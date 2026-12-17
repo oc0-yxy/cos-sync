@@ -1,0 +1,48 @@
+{
+  "name": "cos-local-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Internal HTTP portal that caches Tencent COS metadata locally and syncs files on demand.",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev:server": "tsx watch server/src/server.ts",
+    "dev:web": "vite --config web/vite.config.ts",
+    "dev": "concurrently -k -n server,web -c blue,green \"npm:dev:server\" \"npm:dev:web\"",
+    "build": "npm run build:server && npm run build:web",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build:web": "vite build --config web/vite.config.ts",
+    "start": "node dist/server/src/server.js",
+    "typecheck": "tsc -p tsconfig.server.json --noEmit && vue-tsc -p web/tsconfig.json --noEmit",
+    "test": "node --import tsx --test tests/unit.test.ts tests/api.test.ts"
+  },
+  "dependencies": {
+    "@fastify/static": "^11.0.0",
+    "@lucide/vue": "^1.94.0",
+    "better-sqlite3": "^13.2.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cos-nodejs-sdk-v5": "^3.0.0",
+    "dotenv": "^18.0.10",
+    "fastify": "^5.12.10",
+    "reka-ui": "^2.12.0",
+    "tailwind-merge": "^3.7.3",
+    "vue-router": "^5.7.2",
+    "vue-sonner": "^2.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.12",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "concurrently": "^10.1.0",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.16",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4",
+    "vue": "^3.5.47",
+    "vue-tsc": "^3.4.2"
+  }
+}

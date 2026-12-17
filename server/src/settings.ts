@@ -1,0 +1,117 @@
+import type { RuntimeSettingsDto } from '../../shared/types.js';
+import type { AppDatabase } from './db.js';
+import { HttpError } from './utils.js';
+
+export const RUNTIME_SETTINGS_STATE_KEY = 'runtime_settings';
+
+export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsDto = {
+  metadataIntervalMs: 15_000,
+  syncConcurrency: 3,
+  cacheTtlDays: 7,
+  cleanupIntervalMs: 3_600_000,
+};
+
+interface Limit {
+  label: string;
+  min: number;
+  max: number;
+}
+
+const LIMITS: Record<keyof RuntimeSettingsDto, Limit> = {
+  metadataIntervalMs: {
+    label: '元数据同步间隔',
+    min: 5_000,
+    max: 3_600_000,
+  },
+  syncConcurrency: {
+    label: '同步并发数',
+    min: 1,
+    max: 16,
+  },
+  cacheTtlDays: {
+    label: '缓存保留天数',
+    min: 1,
+    max: 3_650,
+  },
+  cleanupIntervalMs: {
+    label: '自动清理间隔',
+    min: 60_000,
+    max: 604_800_000,
+  },
+};
+
+function coerceStoredInt(value: unknown, key: keyof RuntimeSettingsDto): number {
+  const limit = LIMITS[key];
+  const fallback = DEFAULT_RUNTIME_SETTINGS[key];
+  const numeric = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(numeric)) return fallback;
+  return Math.min(limit.max, Math.max(limit.min, Math.round(numeric)));
+}
+
+export function loadRuntimeSettings(db: AppDatabase): RuntimeSettingsDto {
+  const raw = db.getState(RUNTIME_SETTINGS_STATE_KEY);
+  if (!raw) return { ...DEFAULT_RUNTIME_SETTINGS };
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      metadataIntervalMs: coerceStoredInt(parsed.metadataIntervalMs, 'metadataIntervalMs'),
+      syncConcurrency: coerceStoredInt(parsed.syncConcurrency, 'syncConcurrency'),
+      cacheTtlDays: coerceStoredInt(parsed.cacheTtlDays, 'cacheTtlDays'),
+      cleanupIntervalMs: coerceStoredInt(parsed.cleanupIntervalMs, 'cleanupIntervalMs'),
+    };
+  } catch {
+    return { ...DEFAULT_RUNTIME_SETTINGS };
+  }
+}
+
+export function validateRuntimeSettingsInput(raw: unknown): RuntimeSettingsDto {
+  if (!raw || typeof raw !== 'object') {
+    throw new HttpError(400, '请求体格式无效');
+  }
+  const body = raw as Record<string, unknown>;
+
+  const read = (key: keyof RuntimeSettingsDto): number => {
+    const limit = LIMITS[key];
+    const value = body[key];
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new HttpError(400, `${limit.label}必须是数字`);
+    }
+    if (!Number.isInteger(value)) {
+      throw new HttpError(400, `${limit.label}必须是整数`);
+    }
+    if (value < limit.min || value > limit.max) {
+      throw new HttpError(400, `${limit.label}需在 ${limit.min}~${limit.max} 之间`);
+    }
+    return value;
+  };
+
+  return {
+    metadataIntervalMs: read('metadataIntervalMs'),
+    syncConcurrency: read('syncConcurrency'),
+    cacheTtlDays: read('cacheTtlDays'),
+    cleanupIntervalMs: read('cleanupIntervalMs'),
+  };
+}
+
+export class RuntimeSettingsStore {
+  private current: RuntimeSettingsDto;
+
+  constructor(db: AppDatabase, initialOverrides?: Partial<RuntimeSettingsDto>) {
+    this.current = { ...loadRuntimeSettings(db), ...initialOverrides };
+  }
+
+  get(): RuntimeSettingsDto {
+    return { ...this.current };
+  }
+
+  update(db: AppDatabase, next: RuntimeSettingsDto): RuntimeSettingsDto {
+    this.current = {
+      metadataIntervalMs: next.metadataIntervalMs,
+      syncConcurrency: next.syncConcurrency,
+      cacheTtlDays: next.cacheTtlDays,
+      cleanupIntervalMs: next.cleanupIntervalMs,
+    };
+    db.setState(RUNTIME_SETTINGS_STATE_KEY, JSON.stringify(this.current));
+    return this.get();
+  }
+}
