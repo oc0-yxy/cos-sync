@@ -73,6 +73,35 @@ export interface BucketRecord {
   updatedAt: string;
 }
 
+export interface JobPartRecord {
+  jobId: number;
+  partIndex: number;
+  startByte: number;
+  endByte: number;
+  status: 'pending' | 'done';
+  updatedAt: string;
+}
+
+interface JobPartRow {
+  job_id: number;
+  part_index: number;
+  start_byte: number;
+  end_byte: number;
+  status: string;
+  updated_at: string;
+}
+
+function mapJobPartRow(row: JobPartRow): JobPartRecord {
+  return {
+    jobId: row.job_id,
+    partIndex: row.part_index,
+    startByte: row.start_byte,
+    endByte: row.end_byte,
+    status: row.status === 'done' ? 'done' : 'pending',
+    updatedAt: row.updated_at,
+  };
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS buckets (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -127,6 +156,17 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_bucket_object_key_id ON jobs(bucket_id, object_key, id);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+
+CREATE TABLE IF NOT EXISTS job_parts (
+  job_id INTEGER NOT NULL,
+  part_index INTEGER NOT NULL,
+  start_byte INTEGER NOT NULL,
+  end_byte INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (job_id, part_index)
+);
+CREATE INDEX IF NOT EXISTS idx_job_parts_job_id ON job_parts(job_id);
 
 CREATE TABLE IF NOT EXISTS app_state (
   key TEXT PRIMARY KEY,
@@ -579,6 +619,9 @@ export class AppDatabase {
 
   clearBucketData(id: number): void {
     const clear = this.db.transaction(() => {
+      this.db
+        .prepare('DELETE FROM job_parts WHERE job_id IN (SELECT id FROM jobs WHERE bucket_id = ?)')
+        .run(id);
       this.db.prepare('DELETE FROM directories WHERE bucket_id = ?').run(id);
       this.db.prepare('DELETE FROM objects WHERE bucket_id = ?').run(id);
       this.db.prepare('DELETE FROM jobs WHERE bucket_id = ?').run(id);
@@ -588,6 +631,9 @@ export class AppDatabase {
 
   deleteBucket(id: number): void {
     const remove = this.db.transaction(() => {
+      this.db
+        .prepare('DELETE FROM job_parts WHERE job_id IN (SELECT id FROM jobs WHERE bucket_id = ?)')
+        .run(id);
       this.db.prepare('DELETE FROM directories WHERE bucket_id = ?').run(id);
       this.db.prepare('DELETE FROM objects WHERE bucket_id = ?').run(id);
       this.db.prepare('DELETE FROM jobs WHERE bucket_id = ?').run(id);
@@ -974,6 +1020,86 @@ export class AppDatabase {
     return row ? mapJobRow(row) : null;
   }
 
+  getLatestJobForObjectKey(bucketId: number, objectKey: string): JobRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM jobs
+         WHERE bucket_id = ? AND object_key = ?
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(bucketId, objectKey) as JobRow | undefined;
+    return row ? mapJobRow(row) : null;
+  }
+
+  requeueFailedJob(id: number, bytesDone: number, now: string): JobRecord | null {
+    const info = this.db
+      .prepare(
+        `UPDATE jobs
+         SET status = 'queued', bytes_done = ?, error = NULL, finished_at = NULL, updated_at = ?
+         WHERE id = ? AND status = 'failed'`,
+      )
+      .run(bytesDone, now, id);
+    return info.changes > 0 ? this.getJob(id) : null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Download parts (resumable / multipart)
+  // ---------------------------------------------------------------------------
+
+  getJobParts(jobId: number): JobPartRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM job_parts WHERE job_id = ? ORDER BY part_index ASC')
+      .all(jobId) as JobPartRow[];
+    return rows.map(mapJobPartRow);
+  }
+
+  createJobParts(
+    jobId: number,
+    ranges: Array<{ startByte: number; endByte: number }>,
+    now: string,
+  ): JobPartRecord[] {
+    const insert = this.db.prepare(
+      `INSERT INTO job_parts (job_id, part_index, start_byte, end_byte, status, updated_at)
+       VALUES (?, ?, ?, ?, 'pending', ?)`,
+    );
+    const run = this.db.transaction(() => {
+      ranges.forEach((range, index) => {
+        insert.run(jobId, index, range.startByte, range.endByte, now);
+      });
+    });
+    run();
+    return this.getJobParts(jobId);
+  }
+
+  markJobPartDone(jobId: number, partIndex: number, now: string): void {
+    this.db
+      .prepare(
+        `UPDATE job_parts SET status = 'done', updated_at = ?
+         WHERE job_id = ? AND part_index = ?`,
+      )
+      .run(now, jobId, partIndex);
+  }
+
+  resetJobPartsToPending(jobId: number, now: string): void {
+    this.db
+      .prepare(`UPDATE job_parts SET status = 'pending', updated_at = ? WHERE job_id = ?`)
+      .run(now, jobId);
+  }
+
+  deleteJobParts(jobId: number): void {
+    this.db.prepare('DELETE FROM job_parts WHERE job_id = ?').run(jobId);
+  }
+
+  getDoneJobPartBytes(jobId: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(end_byte - start_byte + 1), 0) AS bytes
+         FROM job_parts WHERE job_id = ? AND status = 'done'`,
+      )
+      .get(jobId) as { bytes: number };
+    return row.bytes;
+  }
+
   getLatestJobsForKeys(bucketId: number, keys: string[]): Map<string, JobRecord> {
     const result = new Map<string, JobRecord>();
     const uniqueKeys = [...new Set(keys)];
@@ -1068,13 +1194,14 @@ export class AppDatabase {
             .run('服务重启导致同步中断，已达到最大重试次数', now, now, row.id);
           failed += 1;
         } else {
+          const completedBytes = this.getDoneJobPartBytes(row.id);
           this.db
             .prepare(
               `UPDATE jobs
-               SET status = 'queued', bytes_done = 0, error = NULL, updated_at = ?
+               SET status = 'queued', bytes_done = ?, error = NULL, updated_at = ?
                WHERE id = ?`,
             )
-            .run(now, row.id);
+            .run(completedBytes, now, row.id);
           requeued += 1;
         }
       }
@@ -1100,7 +1227,11 @@ export class AppDatabase {
   }
 
   deleteJob(id: number): void {
-    this.db.prepare('DELETE FROM jobs WHERE id = ?').run(id);
+    const remove = this.db.transaction(() => {
+      this.db.prepare('DELETE FROM job_parts WHERE job_id = ?').run(id);
+      this.db.prepare('DELETE FROM jobs WHERE id = ?').run(id);
+    });
+    remove();
   }
 
   getAllJobs(bucketId?: number): JobRecord[] {

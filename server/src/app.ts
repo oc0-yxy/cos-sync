@@ -148,7 +148,7 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
     db,
     getBucket: (bucketId) => registry.get(bucketId),
     dataDir: config.dataDir,
-    getConcurrency: () => settingsStore.get().syncConcurrency,
+    getSettings: () => settingsStore.get(),
     recoveryMaxAttempts: RECOVERY_MAX_ATTEMPTS,
     logger: app.log,
   });
@@ -258,6 +258,7 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
       };
     });
   };
+
 
 
   app.setErrorHandler((error, request, reply) => {

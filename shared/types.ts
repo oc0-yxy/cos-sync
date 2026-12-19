@@ -188,4 +188,7 @@ export interface RuntimeSettingsDto {
   syncConcurrency: number;
   cacheTtlDays: number;
   cleanupIntervalMs: number;
+  partThresholdMb: number;
+  partSizeMb: number;
+  partConcurrency: number;
 }

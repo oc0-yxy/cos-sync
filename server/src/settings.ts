@@ -9,6 +9,9 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsDto = {
   syncConcurrency: 3,
   cacheTtlDays: 7,
   cleanupIntervalMs: 3_600_000,
+  partThresholdMb: 64,
+  partSizeMb: 32,
+  partConcurrency: 8,
 };
 
 interface Limit {
@@ -38,6 +41,21 @@ const LIMITS: Record<keyof RuntimeSettingsDto, Limit> = {
     min: 60_000,
     max: 604_800_000,
   },
+  partThresholdMb: {
+    label: '分片阈值',
+    min: 1,
+    max: 102_400,
+  },
+  partSizeMb: {
+    label: '分片大小',
+    min: 1,
+    max: 1_024,
+  },
+  partConcurrency: {
+    label: '单任务分片并发数',
+    min: 1,
+    max: 16,
+  },
 };
 
 function coerceStoredInt(value: unknown, key: keyof RuntimeSettingsDto): number {
@@ -58,6 +76,9 @@ export function loadRuntimeSettings(db: AppDatabase): RuntimeSettingsDto {
       syncConcurrency: coerceStoredInt(parsed.syncConcurrency, 'syncConcurrency'),
       cacheTtlDays: coerceStoredInt(parsed.cacheTtlDays, 'cacheTtlDays'),
       cleanupIntervalMs: coerceStoredInt(parsed.cleanupIntervalMs, 'cleanupIntervalMs'),
+      partThresholdMb: coerceStoredInt(parsed.partThresholdMb, 'partThresholdMb'),
+      partSizeMb: coerceStoredInt(parsed.partSizeMb, 'partSizeMb'),
+      partConcurrency: coerceStoredInt(parsed.partConcurrency, 'partConcurrency'),
     };
   } catch {
     return { ...DEFAULT_RUNTIME_SETTINGS };
@@ -90,6 +111,9 @@ export function validateRuntimeSettingsInput(raw: unknown): RuntimeSettingsDto {
     syncConcurrency: read('syncConcurrency'),
     cacheTtlDays: read('cacheTtlDays'),
     cleanupIntervalMs: read('cleanupIntervalMs'),
+    partThresholdMb: read('partThresholdMb'),
+    partSizeMb: read('partSizeMb'),
+    partConcurrency: read('partConcurrency'),
   };
 }
 
@@ -110,6 +134,9 @@ export class RuntimeSettingsStore {
       syncConcurrency: next.syncConcurrency,
       cacheTtlDays: next.cacheTtlDays,
       cleanupIntervalMs: next.cleanupIntervalMs,
+      partThresholdMb: next.partThresholdMb,
+      partSizeMb: next.partSizeMb,
+      partConcurrency: next.partConcurrency,
     };
     db.setState(RUNTIME_SETTINGS_STATE_KEY, JSON.stringify(this.current));
     return this.get();

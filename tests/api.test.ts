@@ -22,7 +22,12 @@ import type {
 import type { AppConfig, CosConfig } from '../server/src/config.js';
 import type { AppContext } from '../server/src/app.js';
 import { buildApp } from '../server/src/app.js';
-import type { CosAdapter, DownloadOptions, RemoteObject } from '../server/src/types.js';
+import { FatalDownloadError } from '../server/src/types.js';
+import type {
+  CosAdapter,
+  RangeDownloadOptions,
+  RemoteObject,
+} from '../server/src/types.js';
 
 interface FakeFile {
   content: Buffer;
@@ -37,6 +42,11 @@ class TestAdapter implements CosAdapter {
   readonly files = new Map<string, FakeFile>();
   readonly downloads = new Map<string, number>();
   readonly failKeys = new Set<string>();
+  readonly rangeRequests: Array<{ key: string; start: number; end: number }> = [];
+  failRangePredicate: ((key: string, start: number, end: number) => boolean) | null = null;
+  rangeDelayMs = 0;
+  activeRangeDownloads = 0;
+  maxConcurrentRangeDownloads = 0;
 
   add(key: string, content: Buffer | string, lastModified = '2026-12-01T00:00:00.000Z'): void {
     const buffer = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
@@ -64,19 +74,68 @@ class TestAdapter implements CosAdapter {
     return { message: '测试适配器连接成功' };
   }
 
-  async downloadObject(
+  async downloadRange(
     key: string,
     destPath: string,
-    onProgress: (loaded: number, total: number) => void,
-    _options?: DownloadOptions,
+    options: RangeDownloadOptions,
   ): Promise<void> {
-    if (this.failKeys.has(key)) throw new Error('模拟下载失败');
+    if (options.signal?.aborted) throw new Error('下载已取消');
     const file = this.files.get(key);
-    if (!file) throw new Error(`对象不存在: ${key}`);
-    this.downloads.set(key, (this.downloads.get(key) ?? 0) + 1);
-    await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
-    await fs.promises.writeFile(destPath, file.content);
-    onProgress(file.content.length, file.content.length);
+    if (!file) throw new FatalDownloadError(`对象不存在: ${key}`);
+    if (options.etag && options.etag !== file.etag) {
+      throw new FatalDownloadError('对象内容已变化（ETag 不匹配）');
+    }
+
+    const length = options.end - options.start + 1;
+    const slice = file.content.subarray(options.start, options.end + 1);
+    if (slice.length !== length) {
+      throw new FatalDownloadError(`对象大小不匹配: 期望 ${length}，实际 ${slice.length}`);
+    }
+    const writeOffset = options.writeOffset ?? 0;
+
+    this.rangeRequests.push({ key, start: options.start, end: options.end });
+    this.activeRangeDownloads += 1;
+    this.maxConcurrentRangeDownloads = Math.max(
+      this.maxConcurrentRangeDownloads,
+      this.activeRangeDownloads,
+    );
+
+    let handle: Awaited<ReturnType<typeof fs.promises.open>> | null = null;
+    try {
+      try {
+        handle = await fs.promises.open(destPath, 'r+');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          handle = await fs.promises.open(destPath, 'w+');
+        } else {
+          throw error;
+        }
+      }
+
+      const shouldFail =
+        this.failKeys.has(key) ||
+        Boolean(this.failRangePredicate?.(key, options.start, options.end));
+      if (shouldFail) {
+        const half = Math.floor(length / 2);
+        if (half > 0) {
+          await handle.write(slice.subarray(0, half), 0, half, writeOffset);
+          options.onProgress?.(half);
+        }
+        throw new Error('模拟分片下载失败');
+      }
+
+      if (this.rangeDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.rangeDelayMs));
+      }
+      if (options.signal?.aborted) throw new Error('下载已取消');
+
+      this.downloads.set(key, (this.downloads.get(key) ?? 0) + 1);
+      await handle.write(slice, 0, slice.length, writeOffset);
+      options.onProgress?.(slice.length);
+    } finally {
+      this.activeRangeDownloads -= 1;
+      if (handle) await handle.close();
+    }
   }
 }
 
@@ -471,7 +530,7 @@ test('failed jobs surface errors and can be retried after metadata refresh', asy
     keys: ['bad.txt'],
   });
   const failedJob = await waitForJob(ctx, created.jobs[0].id, 'failed');
-  assert.match(failedJob.error ?? '', /模拟下载失败/);
+  assert.match(failedJob.error ?? '', /模拟分片下载失败/);
 
   const failedDownload = await ctx.app.inject({
     method: 'GET',
@@ -483,34 +542,47 @@ test('failed jobs surface errors and can be retried after metadata refresh', asy
   const rootAfterFail = await getJson<BrowseResponseDto>(ctx, `/api/browse?bucketId=${bucketId}`);
   assert.equal(rootAfterFail.files.find((file) => file.key === 'bad.txt')?.job?.status, 'failed');
 
+  // Transient failures keep the partial temp file and part state for resume.
   const tmpAfterFail = fs.readdirSync(path.join(dataDir, 'tmp'));
-  assert.deepEqual(tmpAfterFail, []);
+  assert.deepEqual(tmpAfterFail, [`${failedJob.id}.part`]);
+  const failedParts = ctx.db.getJobParts(failedJob.id);
+  assert.equal(failedParts.length, 1);
+  assert.equal(failedParts[0].status, 'pending');
+
+  // Worker restart must keep partial temp files for resumable jobs.
+  await ctx.worker.stop();
+  ctx.worker.start();
+  assert.ok(fs.existsSync(path.join(dataDir, 'tmp', `${failedJob.id}.part`)));
 
   adapter.failKeys.delete('bad.txt');
   const retried = await postJson<CreateJobsResponseDto>(ctx, '/api/jobs', {
     bucketId,
     keys: ['bad.txt'],
   });
-  assert.notEqual(retried.jobs[0].id, failedJob.id);
+  assert.equal(retried.jobs[0].id, failedJob.id);
   const readyJob = await waitForJob(ctx, retried.jobs[0].id);
   assert.equal(readyJob.status, 'ready');
   assert.equal(adapter.downloads.get('bad.txt'), 1);
-  assert.equal((await getJson<JobResponseDto>(ctx, `/api/jobs/${failedJob.id}`)).job.status, 'failed');
+  assert.equal((await getJson<JobResponseDto>(ctx, `/api/jobs/${failedJob.id}`)).job.status, 'ready');
+  assert.equal(ctx.db.getJobParts(failedJob.id).length, 0);
 
-  // Object content changed after the last metadata snapshot: size validation fails.
+  // Object content changed after the last metadata snapshot: ETag mismatch is fatal.
   const changedCreate = await postJson<CreateJobsResponseDto>(ctx, '/api/jobs', {
     bucketId,
     keys: ['changed.txt'],
   });
   adapter.add('changed.txt', '123456789');
   const mismatchJob = await waitForJob(ctx, changedCreate.jobs[0].id, 'failed');
-  assert.match(mismatchJob.error ?? '', /文件大小校验失败/);
+  assert.match(mismatchJob.error ?? '', /ETag|内容已变化/);
+  assert.equal(ctx.db.getJobParts(mismatchJob.id).length, 0);
+  assert.equal(fs.existsSync(path.join(dataDir, 'tmp', `${mismatchJob.id}.part`)), false);
 
   await ctx.metadata.syncOnce();
   const retryAfterRefresh = await postJson<CreateJobsResponseDto>(ctx, '/api/jobs', {
     bucketId,
     keys: ['changed.txt'],
   });
+  assert.notEqual(retryAfterRefresh.jobs[0].id, mismatchJob.id);
   assert.equal(retryAfterRefresh.jobs[0].totalSize, 9);
   const refreshedJob = await waitForJob(ctx, retryAfterRefresh.jobs[0].id);
   assert.equal(refreshedJob.totalSize, 9);
@@ -519,6 +591,109 @@ test('failed jobs surface errors and can be retried after metadata refresh', asy
     url: `/api/download/${refreshedJob.id}`,
   });
   assert.equal(download.rawPayload.toString('utf8'), '123456789');
+});
+
+test('multipart download runs parts concurrently and resumes pending parts after failure', async (t) => {
+  const adapter = new TestAdapter();
+  addSampleFiles(adapter);
+  const bigSize = 3.5 * 1024 * 1024;
+  const bigContent = Buffer.alloc(bigSize);
+  for (let index = 0; index < bigContent.length; index += 1) {
+    bigContent[index] = (index * 31 + Math.floor(index / 1024)) % 251;
+  }
+  adapter.add('big.bin', bigContent);
+  adapter.rangeDelayMs = 25;
+
+  const { ctx, dataDir, bucketId } = await setup(t, adapter, {}, {
+    syncConcurrency: 1,
+    partThresholdMb: 1,
+    partSizeMb: 1,
+    partConcurrency: 2,
+  });
+  await ctx.metadata.syncOnce();
+  ctx.worker.start();
+
+  let failedPart = false;
+  adapter.failRangePredicate = (key, start) => {
+    if (key === 'big.bin' && start === 2 * 1024 * 1024 && !failedPart) {
+      failedPart = true;
+      return true;
+    }
+    return false;
+  };
+
+  const created = await postJson<CreateJobsResponseDto>(ctx, '/api/jobs', {
+    bucketId,
+    keys: ['big.bin'],
+  });
+  const failedJob = await waitForJob(ctx, created.jobs[0].id, 'failed');
+  assert.match(failedJob.error ?? '', /模拟分片下载失败/);
+
+  const parts = ctx.db.getJobParts(failedJob.id);
+  assert.equal(parts.length, 4);
+  assert.equal(parts[0].status, 'done');
+  assert.equal(parts[1].status, 'done');
+  assert.equal(parts[2].status, 'pending');
+  assert.equal(parts[3].status, 'pending');
+  assert.ok(adapter.maxConcurrentRangeDownloads >= 2);
+
+  const doneBytes = parts
+    .filter((part) => part.status === 'done')
+    .reduce((sum, part) => sum + (part.endByte - part.startByte + 1), 0);
+  assert.equal(doneBytes, 2 * 1024 * 1024);
+  assert.equal(ctx.db.getJob(failedJob.id)?.bytesDone, doneBytes);
+  assert.equal(ctx.db.getJob(failedJob.id)?.status, 'failed');
+
+  const tmpPath = path.join(dataDir, 'tmp', `${failedJob.id}.part`);
+  assert.ok(fs.existsSync(tmpPath));
+  assert.equal(fs.statSync(tmpPath).size, bigContent.length);
+  // Completed part bytes remain in the shared temp file for resume.
+  const firstPartSlice = bigContent.subarray(0, 1024 * 1024);
+  const tempHandle = await fs.promises.open(tmpPath, 'r');
+  try {
+    const buffer = Buffer.alloc(firstPartSlice.length);
+    await tempHandle.read(buffer, 0, buffer.length, 0);
+    assert.ok(buffer.equals(firstPartSlice));
+  } finally {
+    await tempHandle.close();
+  }
+
+  const rangeCount = (start: number): number =>
+    adapter.rangeRequests.filter((request) => request.key === 'big.bin' && request.start === start)
+      .length;
+  assert.equal(rangeCount(0), 1);
+  assert.equal(rangeCount(1024 * 1024), 1);
+
+  // Retry reuses the same failed job and only downloads unfinished parts.
+  const retried = await postJson<CreateJobsResponseDto>(ctx, '/api/jobs', {
+    bucketId,
+    keys: ['big.bin'],
+  });
+  assert.equal(retried.jobs[0].id, failedJob.id);
+  const readyJob = await waitForJob(ctx, retried.jobs[0].id);
+  assert.equal(readyJob.status, 'ready');
+  assert.equal(readyJob.totalSize, bigContent.length);
+  assert.equal(ctx.db.getJobParts(failedJob.id).length, 0);
+  assert.equal(fs.existsSync(tmpPath), false);
+
+  // Parts that already completed before the failure were not requested again.
+  assert.equal(rangeCount(0), 1);
+  assert.equal(rangeCount(1024 * 1024), 1);
+  assert.equal(rangeCount(2 * 1024 * 1024), 2);
+  assert.ok(rangeCount(3 * 1024 * 1024) >= 1 && rangeCount(3 * 1024 * 1024) <= 2);
+
+  const finalPath = path.join(dataDir, 'files', 'default', String(readyJob.id));
+  assert.ok(fs.existsSync(finalPath));
+  assert.equal(fs.statSync(finalPath).size, bigContent.length);
+  assert.ok((await fs.promises.readFile(finalPath)).equals(bigContent));
+
+  const download = await ctx.app.inject({
+    method: 'GET',
+    url: `/api/download/${readyJob.id}`,
+    headers: { range: `bytes=${bigContent.length - 10}-${bigContent.length - 1}` },
+  });
+  assert.equal(download.statusCode, 206);
+  assert.ok(download.rawPayload.equals(bigContent.subarray(bigContent.length - 10)));
 });
 
 test('cleanup removes expired cache, protects active downloads and clears temp files', async (t) => {
@@ -796,6 +971,9 @@ test('admin console manages multiple buckets, renames local folders and clears c
     syncConcurrency: 3,
     cacheTtlDays: 7,
     cleanupIntervalMs: 3_600_000,
+    partThresholdMb: 64,
+    partSizeMb: 32,
+    partConcurrency: 8,
   });
 
   const invalidSettings = await adminPost<{ error?: string }>(
@@ -807,6 +985,9 @@ test('admin console manages multiple buckets, renames local folders and clears c
       syncConcurrency: 3,
       cacheTtlDays: 7,
       cleanupIntervalMs: 3_600_000,
+      partThresholdMb: 64,
+      partSizeMb: 32,
+      partConcurrency: 2,
     },
   );
   assert.equal(invalidSettings.statusCode, 400);
@@ -817,6 +998,9 @@ test('admin console manages multiple buckets, renames local folders and clears c
     syncConcurrency: 5,
     cacheTtlDays: 3,
     cleanupIntervalMs: 1_800_000,
+    partThresholdMb: 128,
+    partSizeMb: 16,
+    partConcurrency: 4,
   });
   assert.equal(savedSettings.statusCode, 200);
   assert.deepEqual(savedSettings.body, {
@@ -824,6 +1008,9 @@ test('admin console manages multiple buckets, renames local folders and clears c
     syncConcurrency: 5,
     cacheTtlDays: 3,
     cleanupIntervalMs: 1_800_000,
+    partThresholdMb: 128,
+    partSizeMb: 16,
+    partConcurrency: 4,
   });
   const statusAfterSettings = await getJson<StatusResponseDto>(ctx, '/api/status');
   assert.equal(statusAfterSettings.meta.intervalMs, 10_000);

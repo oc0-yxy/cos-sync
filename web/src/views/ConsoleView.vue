@@ -31,8 +31,8 @@ import type {
   RuntimeSettingsDto,
   StatusResponseDto,
 } from '@shared/types';
+import BrandLogo from '@/components/BrandLogo.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
-import Badge from '@/components/ui/Badge.vue';
 import Button from '@/components/ui/Button.vue';
 import Input from '@/components/ui/Input.vue';
 import Table from '@/components/ui/Table.vue';
@@ -58,8 +58,6 @@ import {
   updateAdminBucket,
 } from '@/api';
 import { formatBytes, formatClock, formatDateTime, formatInterval } from '@/format';
-
-type BucketBadgeVariant = 'outline' | 'info' | 'success' | 'destructive';
 
 const router = useRouter();
 
@@ -113,6 +111,9 @@ const settingsForm = reactive({
   syncConcurrency: '3',
   cacheTtlDays: '7',
   cleanupIntervalMin: '60',
+  partThresholdMb: '64',
+  partSizeMb: '32',
+  partConcurrency: '8',
 });
 const settingsSaving = ref(false);
 const settingsError = ref('');
@@ -171,11 +172,11 @@ function handleUnauthorized(error: unknown): boolean {
   return false;
 }
 
-function bucketSyncVariant(bucket: AdminBucketDto): BucketBadgeVariant {
-  if (bucket.syncing) return 'info';
-  if (bucket.lastSyncError) return 'destructive';
-  if (bucket.lastSyncAt) return 'success';
-  return 'outline';
+function bucketSyncDotClass(bucket: AdminBucketDto): string {
+  if (bucket.syncing) return 'animate-pulse bg-sky-500';
+  if (bucket.lastSyncError) return 'bg-destructive';
+  if (bucket.lastSyncAt) return 'bg-emerald-500';
+  return 'bg-muted-foreground/40';
 }
 
 function bucketSyncLabel(bucket: AdminBucketDto): string {
@@ -190,6 +191,9 @@ function applySettingsToForm(settings: RuntimeSettingsDto): void {
   settingsForm.syncConcurrency = String(settings.syncConcurrency);
   settingsForm.cacheTtlDays = String(settings.cacheTtlDays);
   settingsForm.cleanupIntervalMin = String(Math.round(settings.cleanupIntervalMs / 60000));
+  settingsForm.partThresholdMb = String(settings.partThresholdMb);
+  settingsForm.partSizeMb = String(settings.partSizeMb);
+  settingsForm.partConcurrency = String(settings.partConcurrency);
   settingsError.value = '';
 }
 
@@ -198,7 +202,20 @@ function buildSettingsPayload(): RuntimeSettingsDto {
   const concurrency = Number(settingsForm.syncConcurrency);
   const ttlDays = Number(settingsForm.cacheTtlDays);
   const cleanupMin = Number(settingsForm.cleanupIntervalMin);
-  if (![metadataSec, concurrency, ttlDays, cleanupMin].every(Number.isFinite)) {
+  const partThresholdMb = Number(settingsForm.partThresholdMb);
+  const partSizeMb = Number(settingsForm.partSizeMb);
+  const partConcurrency = Number(settingsForm.partConcurrency);
+  if (
+    ![
+      metadataSec,
+      concurrency,
+      ttlDays,
+      cleanupMin,
+      partThresholdMb,
+      partSizeMb,
+      partConcurrency,
+    ].every(Number.isFinite)
+  ) {
     throw new Error('请填写有效的数字');
   }
   return {
@@ -206,6 +223,9 @@ function buildSettingsPayload(): RuntimeSettingsDto {
     syncConcurrency: Math.round(concurrency),
     cacheTtlDays: Math.round(ttlDays),
     cleanupIntervalMs: Math.round(cleanupMin * 60000),
+    partThresholdMb: Math.round(partThresholdMb),
+    partSizeMb: Math.round(partSizeMb),
+    partConcurrency: Math.round(partConcurrency),
   };
 }
 
@@ -530,15 +550,10 @@ onBeforeUnmount(() => {
     <div class="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-4 px-4 py-6 sm:px-6 lg:py-8">
       <header class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-center gap-3">
-          <div
-            class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm"
-            aria-hidden="true"
-          >
-            <ShieldCheck class="size-5" />
-          </div>
-          <div class="flex items-center gap-2">
+          <BrandLogo class="size-10 shrink-0" />
+          <div class="flex flex-col">
             <h1 class="text-lg font-semibold leading-tight tracking-tight">版本同步</h1>
-            <Badge variant="secondary" class="font-normal">管理控制台</Badge>
+            <span class="text-xs text-muted-foreground">管理控制台</span>
           </div>
         </div>
 
@@ -680,7 +695,7 @@ onBeforeUnmount(() => {
               <div class="flex min-w-0 flex-col gap-1.5">
                 <div class="flex flex-wrap items-center gap-2">
                   <h2 class="text-base font-semibold tracking-tight">存储桶管理</h2>
-                  <Badge variant="secondary">{{ buckets.length }} 个</Badge>
+                  <span class="text-sm text-muted-foreground">{{ buckets.length }} 个</span>
                 </div>
                 <p class="text-sm text-muted-foreground">
                   支持配置多个 COS 存储桶；路径名称对应本地缓存文件夹
@@ -720,18 +735,9 @@ onBeforeUnmount(() => {
                   </TableCell>
                   <TableCell>
                     <div class="flex min-w-0 flex-col gap-0.5">
-                      <div class="flex min-w-0 items-center gap-1.5">
-                        <span class="truncate text-sm font-medium">
-                          {{ bucket.mock ? 'Mock 演示' : bucket.bucket }}
-                        </span>
-                        <Badge
-                          v-if="bucket.mock"
-                          variant="outline"
-                          class="px-1.5 py-0 text-[10px]"
-                        >
-                          Mock
-                        </Badge>
-                      </div>
+                      <span class="truncate text-sm font-medium">
+                        {{ bucket.mock ? 'Mock 演示' : bucket.bucket }}
+                      </span>
                       <span class="truncate text-xs text-muted-foreground">
                         {{
                           bucket.mock
@@ -746,10 +752,17 @@ onBeforeUnmount(() => {
                   </TableCell>
                   <TableCell>
                     <div class="flex flex-col gap-1">
-                      <Badge :variant="bucketSyncVariant(bucket)" class="gap-1.5 font-medium">
-                        <span class="size-1.5 rounded-full bg-current opacity-80" aria-hidden="true"></span>
+                      <span
+                        class="inline-flex items-center gap-1.5 text-sm"
+                        :class="bucket.lastSyncError ? 'text-destructive' : 'text-foreground'"
+                      >
+                        <span
+                          class="size-1.5 rounded-full"
+                          :class="bucketSyncDotClass(bucket)"
+                          aria-hidden="true"
+                        ></span>
                         {{ bucketSyncLabel(bucket) }}
-                      </Badge>
+                      </span>
                       <p
                         v-if="bucket.lastSyncError"
                         class="max-w-[180px] truncate text-xs text-destructive"
@@ -1060,7 +1073,7 @@ onBeforeUnmount(() => {
             <div class="flex flex-col gap-1.5 border-b p-5">
               <h2 class="text-base font-semibold tracking-tight">同步与清理设置</h2>
               <p class="text-sm text-muted-foreground">
-                调整元数据刷新频率、同步并发和缓存清理策略，保存后立即生效，无需重启服务。
+                调整元数据刷新频率、同步并发、分片下载和缓存清理策略，保存后立即生效，无需重启服务。
               </p>
             </div>
 
@@ -1135,13 +1148,59 @@ onBeforeUnmount(() => {
                     />
                     <p class="text-xs text-muted-foreground">定时清理过期缓存的周期，最小 1 分钟</p>
                   </div>
+
+                  <div class="grid gap-2">
+                    <label for="settings-part-threshold" class="text-sm font-medium leading-none">
+                      分片阈值（MB）
+                    </label>
+                    <Input
+                      id="settings-part-threshold"
+                      v-model="settingsForm.partThresholdMb"
+                      type="text"
+                      inputmode="numeric"
+                      autocomplete="off"
+                      :disabled="settingsSaving"
+                    />
+                    <p class="text-xs text-muted-foreground">大于该大小的文件启用分片下载（1~102400）</p>
+                  </div>
+
+                  <div class="grid gap-2">
+                    <label for="settings-part-size" class="text-sm font-medium leading-none">
+                      分片大小（MB）
+                    </label>
+                    <Input
+                      id="settings-part-size"
+                      v-model="settingsForm.partSizeMb"
+                      type="text"
+                      inputmode="numeric"
+                      autocomplete="off"
+                      :disabled="settingsSaving"
+                    />
+                    <p class="text-xs text-muted-foreground">每个 Range 分片的大小（1~1024）</p>
+                  </div>
+
+                  <div class="grid gap-2">
+                    <label for="settings-part-concurrency" class="text-sm font-medium leading-none">
+                      单任务分片并发数
+                    </label>
+                    <Input
+                      id="settings-part-concurrency"
+                      v-model="settingsForm.partConcurrency"
+                      type="text"
+                      inputmode="numeric"
+                      autocomplete="off"
+                      :disabled="settingsSaving"
+                    />
+                    <p class="text-xs text-muted-foreground">单个同步任务同时下载的分片数（1~16，默认 8）</p>
+                  </div>
                 </div>
 
                 <div
                   class="flex flex-col-reverse gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between"
                 >
                   <p class="max-w-lg text-xs leading-relaxed text-muted-foreground">
-                    降低缓存保留天数后，可等待下次自动清理，或在下方手动执行一次清理。
+                    降低缓存保留天数后，可等待下次自动清理，或在下方手动执行一次清理。最大 COS
+                    并发连接数约为“同步并发数 × 单任务分片并发数”。
                   </p>
                   <Button type="submit" :disabled="settingsSaving">
                     <LoaderCircle v-if="settingsSaving" class="size-4 animate-spin" />
@@ -1163,7 +1222,6 @@ onBeforeUnmount(() => {
               <div class="flex flex-col gap-1.5">
                 <div class="flex flex-wrap items-center gap-2">
                   <h2 class="text-base font-semibold tracking-tight">本地缓存管理</h2>
-                  <Badge variant="secondary" class="font-normal">仅管理员</Badge>
                 </div>
                 <p class="text-sm text-muted-foreground">
                   手动清理仅限管理员在控制台执行；系统仍会按保留期自动清理过期缓存。

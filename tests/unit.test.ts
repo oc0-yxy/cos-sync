@@ -128,12 +128,18 @@ test('runtime settings validation and persistence', (t) => {
   });
 
   assert.deepEqual(loadRuntimeSettings(db), DEFAULT_RUNTIME_SETTINGS);
+  assert.equal(DEFAULT_RUNTIME_SETTINGS.partThresholdMb, 64);
+  assert.equal(DEFAULT_RUNTIME_SETTINGS.partSizeMb, 32);
+  assert.equal(DEFAULT_RUNTIME_SETTINGS.partConcurrency, 8);
 
   const next = validateRuntimeSettingsInput({
     metadataIntervalMs: 10_000,
     syncConcurrency: 5,
     cacheTtlDays: 3,
     cleanupIntervalMs: 1_800_000,
+    partThresholdMb: 128,
+    partSizeMb: 16,
+    partConcurrency: 4,
   });
   const store = new RuntimeSettingsStore(db);
   assert.deepEqual(store.update(db, next), next);
@@ -143,30 +149,43 @@ test('runtime settings validation and persistence', (t) => {
   const reloaded = new RuntimeSettingsStore(db);
   assert.deepEqual(reloaded.get(), next);
 
+  // Older persisted settings without part fields fall back to new defaults.
+  db.setState(
+    'runtime_settings',
+    JSON.stringify({
+      metadataIntervalMs: 20_000,
+      syncConcurrency: 2,
+      cacheTtlDays: 7,
+      cleanupIntervalMs: 3_600_000,
+    }),
+  );
+  const legacySettings = loadRuntimeSettings(db);
+  assert.equal(legacySettings.metadataIntervalMs, 20_000);
+  assert.equal(legacySettings.partThresholdMb, 64);
+  assert.equal(legacySettings.partSizeMb, 32);
+  assert.equal(legacySettings.partConcurrency, 8);
+
   // BuildApp test-style overrides merge over persisted values.
   const overridden = new RuntimeSettingsStore(db, { metadataIntervalMs: 60 });
   assert.equal(overridden.get().metadataIntervalMs, 60);
-  assert.equal(overridden.get().syncConcurrency, 5);
+  assert.equal(overridden.get().syncConcurrency, 2);
 
+  const base = { ...DEFAULT_RUNTIME_SETTINGS };
   assert.throws(
-    () =>
-      validateRuntimeSettingsInput({
-        metadataIntervalMs: 1_000,
-        syncConcurrency: 3,
-        cacheTtlDays: 7,
-        cleanupIntervalMs: 3_600_000,
-      }),
+    () => validateRuntimeSettingsInput({ ...base, metadataIntervalMs: 1_000 }),
     /元数据同步间隔/,
   );
   assert.throws(
-    () =>
-      validateRuntimeSettingsInput({
-        metadataIntervalMs: 15_000,
-        syncConcurrency: 0,
-        cacheTtlDays: 7,
-        cleanupIntervalMs: 3_600_000,
-      }),
+    () => validateRuntimeSettingsInput({ ...base, syncConcurrency: 0 }),
     /同步并发数/,
+  );
+  assert.throws(
+    () => validateRuntimeSettingsInput({ ...base, partSizeMb: 0 }),
+    /分片大小/,
+  );
+  assert.throws(
+    () => validateRuntimeSettingsInput({ ...base, partConcurrency: 0 }),
+    /单任务分片并发数/,
   );
   assert.throws(() => validateRuntimeSettingsInput(null), /请求体/);
 });
@@ -271,15 +290,33 @@ test('TencentCosAdapter lists paginated objects relative to prefix and streams d
     },
     async getObject(params: {
       Key: string;
-      Output: NodeJS.WritableStream & { write: (chunk: Buffer) => boolean; end: (chunk?: Buffer) => void };
+      Range?: string;
+      IfMatch?: string;
+      Output: NodeJS.WritableStream & {
+        write: (chunk: Buffer) => boolean;
+        end: (chunk?: Buffer) => void;
+      };
       onProgress?: (info: { loaded: number; total: number; speed: number; percent: number }) => void;
     }) {
-      objectCalls.push({ Key: params.Key });
-      params.onProgress?.({ loaded: 6, total: content.length, speed: 1, percent: 0.3 });
-      params.Output.write(content.subarray(0, 6));
-      params.onProgress?.({ loaded: content.length, total: content.length, speed: 1, percent: 1 });
-      params.Output.end(content.subarray(6));
-      return { ETag: '"etag-a"', statusCode: 200, headers: {} };
+      objectCalls.push({ Key: params.Key, Range: params.Range, IfMatch: params.IfMatch });
+      if (params.IfMatch && params.IfMatch !== '"etag-a"') {
+        const error = Object.assign(new Error('Precondition Failed'), {
+          statusCode: 412,
+          code: 'PreconditionFailed',
+        });
+        throw error;
+      }
+      const rangeMatch = /^bytes=(\d+)-(\d+)$/.exec(params.Range ?? '');
+      if (!rangeMatch) {
+        throw Object.assign(new Error('Range required'), { statusCode: 400 });
+      }
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+      const slice = content.subarray(start, end + 1);
+      params.onProgress?.({ loaded: slice.length, total: slice.length, speed: 1, percent: 1 });
+      params.Output.write(slice);
+      params.Output.end();
+      return { ETag: '"etag-a"', statusCode: 206, headers: {} };
     },
   };
 
@@ -316,18 +353,47 @@ test('TencentCosAdapter lists paginated objects relative to prefix and streams d
   assert.equal(bucketCalls[1].Marker, 'public/b.txt');
 
   const dest = path.join(tempDir, 'a.txt.part');
-  const progress: Array<[number, number]> = [];
-  await adapter.downloadObject(
-    'a.txt',
-    dest,
-    (loaded, total) => progress.push([loaded, total]),
-    { expectedSize: content.length },
-  );
+  const progress: number[] = [];
+  await adapter.downloadRange('a.txt', dest, {
+    start: 0,
+    end: content.length - 1,
+    etag: 'etag-a',
+    onProgress: (loaded) => progress.push(loaded),
+  });
   assert.equal(objectCalls.length, 1);
   assert.equal(objectCalls[0].Key, 'public/a.txt');
+  assert.equal(objectCalls[0].Range, `bytes=0-${content.length - 1}`);
+  assert.equal(objectCalls[0].IfMatch, '"etag-a"');
   assert.equal(await fs.promises.readFile(dest, 'utf8'), content.toString('utf8'));
-  assert.ok(progress.length >= 2);
-  assert.deepEqual(progress[progress.length - 1], [content.length, content.length]);
+  assert.equal(progress[progress.length - 1], content.length);
+
+  // Positional writes into a shared temp file preserve surrounding bytes.
+  const shared = path.join(tempDir, 'shared.part');
+  const initialShared = Buffer.alloc(content.length);
+  content.copy(initialShared, 0, 0, 6);
+  await fs.promises.writeFile(shared, initialShared);
+  objectCalls.length = 0;
+  await adapter.downloadRange('a.txt', shared, {
+    start: 6,
+    end: content.length - 1,
+    writeOffset: 6,
+    etag: 'etag-a',
+  });
+  assert.equal(objectCalls[0].Range, `bytes=6-${content.length - 1}`);
+  assert.equal(await fs.promises.readFile(shared, 'utf8'), content.toString('utf8'));
+
+  // ETag mismatch is fatal and not retried.
+  const beforeMismatch = objectCalls.length;
+  await assert.rejects(
+    () =>
+      adapter.downloadRange('a.txt', shared, {
+        start: 0,
+        end: 1,
+        etag: 'other-etag',
+      }),
+    /ETag|内容已变化/,
+  );
+  assert.equal(objectCalls.length, beforeMismatch + 1);
 });
 
 test('AppDatabase applies metadata snapshots, browses and searches', (t) => {

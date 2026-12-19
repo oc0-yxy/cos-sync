@@ -3,7 +3,8 @@ import path from 'node:path';
 import { finished } from 'node:stream/promises';
 import COS from 'cos-nodejs-sdk-v5';
 import type { CosConfig } from '../config.js';
-import type { CosAdapter, DownloadOptions, RemoteObject } from '../types.js';
+import type { CosAdapter, RangeDownloadOptions, RemoteObject } from '../types.js';
+import { FatalDownloadError } from '../types.js';
 import {
   delay,
   errorMessage,
@@ -13,6 +14,40 @@ import {
 
 const PAGE_SIZE = 1000;
 const DOWNLOAD_ATTEMPTS = 3;
+
+function quoteEtag(etag: string): string {
+  const trimmed = etag.trim();
+  if (trimmed.startsWith('"') || trimmed.startsWith('W/"')) return trimmed;
+  return `"${trimmed}"`;
+}
+
+function isPreconditionFailed(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { statusCode?: unknown; code?: unknown; message?: unknown };
+  if (Number(candidate.statusCode) === 412) return true;
+  const code = String(candidate.code ?? '');
+  if (code === 'PreconditionFailed' || code === '412') return true;
+  const message = String(candidate.message ?? '');
+  return /precondition\s*failed|412/i.test(message);
+}
+
+function wrapDownloadError(key: string, start: number, end: number, lastError: unknown): Error {
+  const source =
+    lastError instanceof Error ? lastError : new Error(errorMessage(lastError));
+  const wrapped = new Error(
+    `COS 分片下载失败 (${key} bytes=${start}-${end}): ${source.message}`,
+  );
+  const sourceRecord = lastError as Record<string, unknown> | null;
+  if (sourceRecord && typeof sourceRecord === 'object') {
+    const target = wrapped as unknown as Record<string, unknown>;
+    for (const property of ['statusCode', 'code', 'Code', 'RequestId']) {
+      if (sourceRecord[property] !== undefined) {
+        target[property] = sourceRecord[property];
+      }
+    }
+  }
+  return wrapped;
+}
 
 /**
  * Tencent COS adapter using the official Node.js SDK.
@@ -105,48 +140,104 @@ export class TencentCosAdapter implements CosAdapter {
     return objects;
   }
 
-  async downloadObject(
+  async downloadRange(
     key: string,
     destPath: string,
-    onProgress: (loaded: number, total: number) => void,
-    options?: DownloadOptions,
+    options: RangeDownloadOptions,
   ): Promise<void> {
+    const { start, end, etag, signal } = options;
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end < start
+    ) {
+      throw new FatalDownloadError(`无效的分片范围: ${start}-${end}`);
+    }
+
     const fullKey = this.prefix + key;
-    const expectedSize = options?.expectedSize;
+    const expectedLength = end - start + 1;
+    const writeOffset = options.writeOffset ?? 0;
     await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+    try {
+      await fs.promises.access(destPath);
+    } catch {
+      const handle = await fs.promises.open(destPath, 'a');
+      await handle.close();
+    }
 
     let lastError: unknown;
     for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
-      await fs.promises.rm(destPath, { force: true });
-      const stream = fs.createWriteStream(destPath);
-      const finishedPromise = finished(stream).then(() => undefined);
+      if (signal?.aborted) throw new Error('下载已取消');
+
+      const stream = fs.createWriteStream(destPath, { flags: 'r+', start: writeOffset });
+      const finishedPromise = finished(stream);
       const requestPromise = this.cos.getObject({
         Bucket: this.bucket,
         Region: this.region,
         Key: fullKey,
         Headers: {},
         Output: stream,
+        Range: `bytes=${start}-${end}`,
+        ...(etag ? { IfMatch: quoteEtag(etag) } : {}),
         onProgress: (info) => {
-          const loaded = Number(info?.loaded) || 0;
-          const total = expectedSize ?? (Number(info?.total) || 0);
-          onProgress(loaded, total || loaded);
+          const loaded = Math.max(
+            0,
+            Math.min(expectedLength, Number(info?.loaded) || 0),
+          );
+          options.onProgress?.(loaded);
         },
       });
 
+      let aborted = false;
+      const onAbort = (): void => {
+        aborted = true;
+        stream.destroy(new Error('下载已取消'));
+      };
+      if (signal) {
+        if (signal.aborted) {
+          stream.destroy();
+          await Promise.allSettled([requestPromise, finishedPromise]);
+          throw new Error('下载已取消');
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
       try {
-        await Promise.all([requestPromise, finishedPromise]);
+        const [result] = await Promise.all([requestPromise, finishedPromise]);
+        if (aborted || signal?.aborted) throw new Error('下载已取消');
+        const statusCode = (result as { statusCode?: number } | undefined)?.statusCode;
+        if (statusCode !== undefined && statusCode !== 206) {
+          throw new FatalDownloadError(
+            `COS 未按 Range 返回分段内容（HTTP ${statusCode}）`,
+          );
+        }
+        if (stream.bytesWritten !== expectedLength) {
+          throw new FatalDownloadError(
+            `分片大小校验失败：期望 ${expectedLength} 字节，实际 ${stream.bytesWritten} 字节`,
+          );
+        }
+        options.onProgress?.(expectedLength);
         return;
       } catch (error) {
         lastError = error;
         stream.destroy();
         await Promise.allSettled([requestPromise, finishedPromise]);
-        await fs.promises.rm(destPath, { force: true }).catch(() => undefined);
+        if (error instanceof FatalDownloadError) throw error;
+        if (isPreconditionFailed(error)) {
+          throw new FatalDownloadError(
+            '对象内容已变化（ETag 不匹配），请等待元数据同步后重试',
+          );
+        }
+        if (aborted || signal?.aborted) throw new Error('下载已取消');
         if (attempt < DOWNLOAD_ATTEMPTS) {
           await delay(500 * 2 ** (attempt - 1));
         }
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
       }
     }
 
-    throw new Error(`COS 下载失败 (${key}): ${errorMessage(lastError)}`);
+    throw wrapDownloadError(key, start, end, lastError);
   }
 }

@@ -4,14 +4,15 @@ import { useRouter } from 'vue-router';
 import { Toaster, toast } from 'vue-sonner';
 import {
   ArrowLeft,
+  Check,
   ChevronLeft,
   ChevronRight,
   Clock,
   CloudDownload,
+  Copy,
   Download,
   File,
   Folder,
-  HardDrive,
   Inbox,
   LoaderCircle,
   RefreshCw,
@@ -30,7 +31,7 @@ import type {
   MetaStatusDto,
   StatusResponseDto,
 } from '@shared/types';
-import Badge from '@/components/ui/Badge.vue';
+import BrandLogo from '@/components/BrandLogo.vue';
 import Button from '@/components/ui/Button.vue';
 import Input from '@/components/ui/Input.vue';
 import Progress from '@/components/ui/Progress.vue';
@@ -56,14 +57,6 @@ import {
 
 const PAGE_SIZE = 100;
 
-type BadgeVariant =
-  | 'outline'
-  | 'secondary'
-  | 'warning'
-  | 'info'
-  | 'success'
-  | 'destructive';
-
 const router = useRouter();
 const currentBucketId = ref<number | null>(null);
 const prefix = ref('');
@@ -79,6 +72,8 @@ const browseError = ref('');
 
 const selected = reactive(new Set<string>());
 const creatingKeys = reactive(new Set<string>());
+const copiedJobId = ref<number | null>(null);
+let copiedResetTimer: number | undefined;
 
 let fastTimer: number | undefined;
 let slowTimer: number | undefined;
@@ -214,25 +209,35 @@ function statusLabel(job: JobDto | null): string {
   }
 }
 
-function statusVariant(job: JobDto | null): BadgeVariant {
-  if (!job) return 'outline';
+function statusDotClass(job: JobDto | null): string {
+  if (!job) return 'bg-muted-foreground/40';
   switch (job.status) {
     case 'queued':
-      return 'warning';
+      return 'bg-amber-500';
     case 'running':
-      return 'info';
+      return 'animate-pulse bg-sky-500';
     case 'ready':
-      return 'success';
+      return 'bg-emerald-500';
     case 'failed':
-      return 'destructive';
+      return 'bg-destructive';
   }
 }
 
-function bucketSyncVariant(bucket: BucketSummaryDto): BadgeVariant {
-  if (bucket.syncing) return 'info';
-  if (bucket.lastSyncError) return 'destructive';
-  if (bucket.lastSyncAt) return 'success';
-  return 'outline';
+function statusTextClass(job: JobDto | null): string {
+  if (!job) return 'text-muted-foreground';
+  if (job.status === 'failed') return 'text-destructive';
+  return 'text-foreground';
+}
+
+function bucketSyncDotClass(bucket: BucketSummaryDto): string {
+  if (bucket.syncing) return 'animate-pulse bg-sky-500';
+  if (bucket.lastSyncError) return 'bg-destructive';
+  if (bucket.lastSyncAt) return 'bg-emerald-500';
+  return 'bg-muted-foreground/40';
+}
+
+function bucketSyncTextClass(bucket: BucketSummaryDto): string {
+  return bucket.lastSyncError ? 'text-destructive' : 'text-foreground';
 }
 
 function bucketSyncLabel(bucket: BucketSummaryDto): string {
@@ -498,6 +503,51 @@ function triggerBrowserDownload(url: string): void {
   window.setTimeout(() => iframe.remove(), 60_000);
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand for non-secure origins such as LAN HTTP.
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const copied = document.execCommand('copy');
+    textarea.remove();
+    return copied;
+  } catch {
+    return false;
+  }
+}
+
+async function copyDownloadLink(file: FileDto): Promise<void> {
+  const job = file.job;
+  if (!job || job.status !== 'ready') return;
+  const link = new URL(downloadUrl(job.id), window.location.origin).href;
+  const copied = await copyTextToClipboard(link);
+  if (!copied) {
+    showToast('复制下载链接失败，请手动复制地址栏中的链接', 'error');
+    return;
+  }
+  copiedJobId.value = job.id;
+  if (copiedResetTimer !== undefined) window.clearTimeout(copiedResetTimer);
+  copiedResetTimer = window.setTimeout(() => {
+    copiedJobId.value = null;
+    copiedResetTimer = undefined;
+  }, 2000);
+  showToast('下载链接已复制', 'success');
+}
+
 async function downloadFile(file: FileDto): Promise<void> {
   const job = file.job;
   if (!job || job.status !== 'ready') return;
@@ -551,6 +601,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   if (fastTimer !== undefined) window.clearInterval(fastTimer);
   if (slowTimer !== undefined) window.clearInterval(slowTimer);
+  if (copiedResetTimer !== undefined) window.clearTimeout(copiedResetTimer);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
 });
 </script>
@@ -560,23 +611,14 @@ onBeforeUnmount(() => {
     <div class="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 px-4 py-6 sm:px-6 lg:py-8">
       <header class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-center gap-3">
-          <div
-            class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm"
-            aria-hidden="true"
-          >
-            <CloudDownload class="size-5" />
-          </div>
+          <BrandLogo class="size-10 shrink-0" />
           <h1 class="text-lg font-semibold leading-tight tracking-tight">版本同步</h1>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-3">
           <div
-            class="inline-flex h-8 max-w-full items-center gap-2 rounded-md border bg-background px-3 text-xs font-medium text-muted-foreground shadow-xs"
-            :class="{
-              'border-destructive/30 bg-destructive/5 text-destructive':
-                headerSyncState === 'error',
-              'border-sky-200 bg-sky-50/60 text-sky-700': headerSyncState === 'syncing',
-            }"
+            class="inline-flex max-w-full items-center gap-2 text-xs text-muted-foreground"
+            :class="headerSyncState === 'error' && 'text-destructive'"
             :title="metaTooltip"
           >
             <span
@@ -636,14 +678,12 @@ onBeforeUnmount(() => {
               <span class="text-sm font-medium">
                 {{ syncedOnly ? '已同步存储桶' : '全部存储桶' }}
               </span>
-              <Badge variant="secondary">{{ buckets.length }} 个</Badge>
+              <span class="text-sm text-muted-foreground">{{ buckets.length }} 个</span>
             </template>
             <template v-else-if="isSearch">
               <div class="flex min-w-0 items-center gap-2 text-sm">
                 <span class="shrink-0 text-muted-foreground">搜索结果</span>
-                <Badge variant="secondary" class="max-w-[220px] truncate font-normal">
-                  {{ browsing?.query }}
-                </Badge>
+                <span class="max-w-[220px] truncate font-medium">“{{ browsing?.query }}”</span>
               </div>
               <Button variant="ghost" size="sm" class="h-8 px-2.5" @click="clearSearch">
                 <ArrowLeft class="size-3.5" />
@@ -729,13 +769,13 @@ onBeforeUnmount(() => {
                 @click="syncSelected"
               >
                 <CloudDownload class="size-4" />
-                {{ syncingSelection ? '提交中…' : '同步所选' }}
-                <span
-                  v-if="selectedCount > 0"
-                  class="ml-0.5 inline-flex h-5 min-w-5 items-center justify-center rounded-md bg-primary-foreground/15 px-1.5 text-[11px] font-medium tabular-nums"
-                >
-                  {{ selectedCount }}
-                </span>
+                {{
+                  syncingSelection
+                    ? '提交中…'
+                    : selectedCount > 0
+                      ? `同步所选 (${selectedCount})`
+                      : '同步所选'
+                }}
               </Button>
             </template>
           </div>
@@ -795,18 +835,9 @@ onBeforeUnmount(() => {
               </TableCell>
               <TableCell>
                 <div class="flex min-w-0 flex-col gap-0.5">
-                  <div class="flex min-w-0 items-center gap-1.5">
-                    <span class="truncate text-sm font-medium">
-                      {{ bucket.mock ? 'Mock 演示' : bucket.bucket }}
-                    </span>
-                    <Badge
-                      v-if="bucket.mock"
-                      variant="outline"
-                      class="px-1.5 py-0 text-[10px]"
-                    >
-                      Mock
-                    </Badge>
-                  </div>
+                  <span class="truncate text-sm font-medium">
+                    {{ bucket.mock ? 'Mock 演示' : bucket.bucket }}
+                  </span>
                   <span class="truncate text-xs text-muted-foreground">
                     {{
                       bucket.mock
@@ -821,10 +852,17 @@ onBeforeUnmount(() => {
               </TableCell>
               <TableCell>
                 <div class="flex flex-col gap-1">
-                  <Badge :variant="bucketSyncVariant(bucket)" class="gap-1.5 font-medium">
-                    <span class="size-1.5 rounded-full bg-current opacity-80" aria-hidden="true"></span>
+                  <span
+                    class="inline-flex items-center gap-1.5 text-sm"
+                    :class="bucketSyncTextClass(bucket)"
+                  >
+                    <span
+                      class="size-1.5 rounded-full"
+                      :class="bucketSyncDotClass(bucket)"
+                      aria-hidden="true"
+                    ></span>
                     {{ bucketSyncLabel(bucket) }}
-                  </Badge>
+                  </span>
                   <p
                     v-if="bucket.lastSyncError"
                     class="max-w-[190px] truncate text-xs text-destructive"
@@ -896,7 +934,7 @@ onBeforeUnmount(() => {
               <TableHead class="w-28">大小</TableHead>
               <TableHead class="w-44">修改时间</TableHead>
               <TableHead class="w-60">状态</TableHead>
-              <TableHead class="w-28 pr-4 text-right">操作</TableHead>
+              <TableHead class="w-48 pr-4 text-right">操作</TableHead>
             </TableRow>
           </TableHeader>
 
@@ -926,7 +964,7 @@ onBeforeUnmount(() => {
               <TableCell class="text-sm text-muted-foreground">—</TableCell>
               <TableCell class="text-sm text-muted-foreground">—</TableCell>
               <TableCell>
-                <Badge variant="secondary">目录</Badge>
+                <span class="text-sm text-muted-foreground">文件夹</span>
               </TableCell>
               <TableCell class="pr-4 text-right">
                 <Button
@@ -993,14 +1031,17 @@ onBeforeUnmount(() => {
               <TableCell>
                 <div class="flex flex-col gap-1.5">
                   <div class="flex items-center gap-2">
-                    <Badge
-                      :variant="statusVariant(file.job)"
-                      class="gap-1.5 font-medium"
-                      :class="!file.job && 'text-muted-foreground'"
+                    <span
+                      class="inline-flex items-center gap-1.5 text-sm"
+                      :class="statusTextClass(file.job)"
                     >
-                      <span class="size-1.5 rounded-full bg-current opacity-80" aria-hidden="true"></span>
+                      <span
+                        class="size-1.5 rounded-full"
+                        :class="statusDotClass(file.job)"
+                        aria-hidden="true"
+                      ></span>
                       {{ statusLabel(file.job) }}
-                    </Badge>
+                    </span>
                     <span
                       v-if="file.job?.status === 'running'"
                       class="text-xs font-medium tabular-nums text-muted-foreground"
@@ -1054,10 +1095,23 @@ onBeforeUnmount(() => {
                   </Button>
                 </template>
                 <template v-else-if="file.job.status === 'ready'">
-                  <Button size="sm" class="h-8 px-2.5" @click="downloadFile(file)">
-                    <Download class="size-3.5" />
-                    下载
-                  </Button>
+                  <div class="flex items-center justify-end gap-1.5">
+                    <Button size="sm" class="h-8 px-2.5" @click="downloadFile(file)">
+                      <Download class="size-3.5" />
+                      下载
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      class="h-8 px-2.5"
+                      title="复制该文件的直链下载地址"
+                      @click="copyDownloadLink(file)"
+                    >
+                      <Check v-if="copiedJobId === file.job.id" class="size-3.5" />
+                      <Copy v-else class="size-3.5" />
+                      {{ copiedJobId === file.job.id ? '已复制' : '复制链接' }}
+                    </Button>
+                  </div>
                 </template>
                 <template v-else>
                   <Button
@@ -1180,23 +1234,13 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <footer class="flex flex-col gap-3 px-1 sm:flex-row sm:items-center sm:justify-between">
-        <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
-          <span class="inline-flex items-center gap-1.5">
-            <HardDrive class="size-3.5" />
-            本地缓存：{{ cache?.readyJobs ?? 0 }} 个文件 · {{ formatBytes(cache?.readyBytes ?? 0) }}
-          </span>
-          <span class="inline-flex items-center gap-1.5">
-            <Clock class="size-3.5" />
-            保留 {{ meta?.ttlDays ?? '—' }} 天后自动清理
-          </span>
-          <span v-if="cache?.lastCleanupAt">上次清理：{{ formatDateTime(cache.lastCleanupAt) }}</span>
-          <span
-            v-if="activeJobCount > 0"
-            class="inline-flex items-center gap-1.5 font-medium text-foreground"
-          >
-            <LoaderCircle class="size-3.5 animate-spin" />
-            后台任务：{{ activeJobCount }} 个进行中
+      <footer class="flex flex-col gap-2 px-1 text-xs text-muted-foreground sm:flex-row sm:items-center">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span>缓存 {{ cache?.readyJobs ?? 0 }} 个文件 · {{ formatBytes(cache?.readyBytes ?? 0) }}</span>
+          <span>保留 {{ meta?.ttlDays ?? '—' }} 天</span>
+          <span v-if="cache?.lastCleanupAt">上次清理 {{ formatDateTime(cache.lastCleanupAt) }}</span>
+          <span v-if="activeJobCount > 0" class="font-medium text-foreground">
+            后台任务 {{ activeJobCount }} 个进行中
           </span>
         </div>
       </footer>

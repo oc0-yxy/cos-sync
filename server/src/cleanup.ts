@@ -195,7 +195,17 @@ export class CleanupService {
     for (const entry of entries) {
       const fullPath = path.join(this.tmpDir, entry.name);
       const match = /^(\d+)\.part$/.exec(entry.name);
-      if (match && this.isJobActive(Number(match[1]))) continue;
+      if (match) {
+        const jobId = Number(match[1]);
+        if (this.isJobActive(jobId)) continue;
+        // Keep partial files for jobs that may still be resumed/retried.
+        try {
+          const job = this.db.getJob(jobId);
+          if (job && job.status !== 'ready') continue;
+        } catch {
+          // Fall through to age-based cleanup if the database is unavailable.
+        }
+      }
 
       try {
         const stat = await fs.promises.stat(fullPath);

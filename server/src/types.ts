@@ -40,8 +40,25 @@ export interface JobRecord {
   lastAccessAt: string | null;
 }
 
-export interface DownloadOptions {
-  expectedSize?: number;
+/** Errors that should not be retried and invalidate any partial download state. */
+export class FatalDownloadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FatalDownloadError';
+  }
+}
+
+export interface RangeDownloadOptions {
+  /** Inclusive object byte range. */
+  start: number;
+  end: number;
+  /** File position where downloaded bytes are written; defaults to 0. */
+  writeOffset?: number;
+  /** Expected object ETag; adapters should reject if the remote object changed. */
+  etag?: string;
+  signal?: AbortSignal;
+  /** Bytes downloaded by this range request (0..end-start+1). */
+  onProgress?: (loaded: number) => void;
 }
 
 export interface CosAdapter {
@@ -49,12 +66,12 @@ export interface CosAdapter {
   readonly sourceLabel: string;
   readonly prefix: string;
   listObjects(): Promise<RemoteObject[]>;
-  downloadObject(
-    key: string,
-    destPath: string,
-    onProgress: (loaded: number, total: number) => void,
-    options?: DownloadOptions,
-  ): Promise<void>;
+  /**
+   * Download an inclusive byte range into destPath at writeOffset using
+   * positional writes. Must not truncate or delete destPath on failure so
+   * other parts of the same shared temporary file remain intact.
+   */
+  downloadRange(key: string, destPath: string, options: RangeDownloadOptions): Promise<void>;
   /** Lightweight permission/connectivity check used by the admin console. */
   probe(): Promise<{ message: string }>;
 }

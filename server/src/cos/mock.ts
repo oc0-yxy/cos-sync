@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { CosAdapter, DownloadOptions, RemoteObject } from '../types.js';
+import { once } from 'node:events';
+import { finished } from 'node:stream/promises';
+import type {
+  CosAdapter,
+  RangeDownloadOptions,
+  RemoteObject,
+} from '../types.js';
+import { FatalDownloadError } from '../types.js';
 import { delay } from '../utils.js';
 
 interface MockObjectSeed {
@@ -27,6 +34,7 @@ const MOCK_SEEDS: MockObjectSeed[] = [
 ];
 
 const CHUNK_SIZE = 64 * 1024;
+const PATTERN_SIZE = 64 * 1024;
 
 export interface MockCosOptions {
   latencyMs?: number;
@@ -35,7 +43,7 @@ export interface MockCosOptions {
 
 /**
  * Local stand-in for COS used for demos, UI development and end-to-end tests.
- * It produces deterministic file content of the declared size without any network access.
+ * Supports Range downloads with deterministic content and simulated latency.
  */
 export class MockCosAdapter implements CosAdapter {
   readonly mock = true;
@@ -43,7 +51,7 @@ export class MockCosAdapter implements CosAdapter {
   readonly sourceLabel = 'Mock 演示桶';
 
   private readonly objects: RemoteObject[];
-  private readonly sizes = new Map<string, number>();
+  private readonly objectsByKey = new Map<string, RemoteObject>();
   private readonly latencyMs: number;
 
   constructor(options: MockCosOptions = {}) {
@@ -63,7 +71,7 @@ export class MockCosAdapter implements CosAdapter {
       };
     });
     for (const object of this.objects) {
-      this.sizes.set(object.key, object.size);
+      this.objectsByKey.set(object.key, object);
     }
   }
 
@@ -75,44 +83,67 @@ export class MockCosAdapter implements CosAdapter {
     return { message: `Mock 演示数据源可用（${this.objects.length} 个演示对象）` };
   }
 
-  async downloadObject(
+  async downloadRange(
     key: string,
     destPath: string,
-    onProgress: (loaded: number, total: number) => void,
-    _options?: DownloadOptions,
+    options: RangeDownloadOptions,
   ): Promise<void> {
-    const size = this.sizes.get(key);
-    if (size === undefined) {
-      throw new Error(`模拟对象不存在: ${key}`);
+    const object = this.objectsByKey.get(key);
+    if (!object) {
+      throw new FatalDownloadError(`模拟对象不存在: ${key}`);
+    }
+    if (options.etag && options.etag !== object.etag) {
+      throw new FatalDownloadError('模拟对象内容已变化（ETag 不匹配）');
     }
 
+    const { start, end } = options;
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end < start ||
+      end >= object.size
+    ) {
+      throw new FatalDownloadError(`无效的分片范围: ${start}-${end}`);
+    }
+
+    const length = end - start + 1;
+    const writeOffset = options.writeOffset ?? 0;
     await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+    try {
+      await fs.promises.access(destPath);
+    } catch {
+      await fs.promises.writeFile(destPath, Buffer.alloc(0));
+    }
+
     const pattern = buildPattern(key);
-    const handle = await fs.promises.open(destPath, 'w');
+    const stream = fs.createWriteStream(destPath, { flags: 'r+', start: writeOffset });
     try {
       let written = 0;
-      while (written < size) {
-        const chunkLength = Math.min(CHUNK_SIZE, size - written);
-        let chunkOffset = 0;
-        while (chunkOffset < chunkLength) {
-          const { bytesWritten } = await handle.write(
-            pattern,
-            chunkOffset,
-            chunkLength - chunkOffset,
-            written + chunkOffset,
-          );
-          if (bytesWritten <= 0) throw new Error('模拟下载写入失败');
-          chunkOffset += bytesWritten;
+      while (written < length) {
+        if (options.signal?.aborted) {
+          throw new Error('下载已取消');
+        }
+        const chunkLength = Math.min(CHUNK_SIZE, length - written);
+        const chunk = Buffer.allocUnsafe(chunkLength);
+        for (let index = 0; index < chunkLength; index += 1) {
+          chunk[index] = pattern[(start + written + index) % pattern.length];
+        }
+        if (!stream.write(chunk)) {
+          await once(stream, 'drain');
         }
         written += chunkLength;
-        onProgress(written, size);
-        if (this.latencyMs > 0 && written < size) {
+        options.onProgress?.(written);
+        if (this.latencyMs > 0 && written < length) {
           await delay(this.latencyMs);
         }
       }
-      if (size === 0) onProgress(0, 0);
-    } finally {
-      await handle.close();
+      stream.end();
+      await finished(stream);
+      if (options.signal?.aborted) throw new Error('下载已取消');
+    } catch (error) {
+      stream.destroy();
+      throw error;
     }
   }
 }
@@ -122,7 +153,7 @@ function buildPattern(key: string): Buffer {
   const lines: string[] = [];
   let bytes = 0;
   let index = 0;
-  while (bytes < CHUNK_SIZE) {
+  while (bytes < PATTERN_SIZE) {
     const prefix = `[${String(index).padStart(4, '0')}] Mock COS object: ${key} | `;
     const padding = '.'.repeat(Math.max(0, width - (prefix.length % width)));
     const line = `${prefix}${padding}\n`;
@@ -130,5 +161,5 @@ function buildPattern(key: string): Buffer {
     bytes += Buffer.byteLength(line, 'utf8');
     index += 1;
   }
-  return Buffer.from(lines.join(''), 'utf8').subarray(0, CHUNK_SIZE);
+  return Buffer.from(lines.join(''), 'utf8').subarray(0, PATTERN_SIZE);
 }
