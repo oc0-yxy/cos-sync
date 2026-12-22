@@ -128,11 +128,13 @@ test('runtime settings validation and persistence', (t) => {
   });
 
   assert.deepEqual(loadRuntimeSettings(db), DEFAULT_RUNTIME_SETTINGS);
+  assert.equal(DEFAULT_RUNTIME_SETTINGS.syncEnabled, true);
   assert.equal(DEFAULT_RUNTIME_SETTINGS.partThresholdMb, 64);
   assert.equal(DEFAULT_RUNTIME_SETTINGS.partSizeMb, 32);
   assert.equal(DEFAULT_RUNTIME_SETTINGS.partConcurrency, 8);
 
   const next = validateRuntimeSettingsInput({
+    syncEnabled: false,
     metadataIntervalMs: 10_000,
     syncConcurrency: 5,
     cacheTtlDays: 3,
@@ -161,6 +163,7 @@ test('runtime settings validation and persistence', (t) => {
   );
   const legacySettings = loadRuntimeSettings(db);
   assert.equal(legacySettings.metadataIntervalMs, 20_000);
+  assert.equal(legacySettings.syncEnabled, true);
   assert.equal(legacySettings.partThresholdMb, 64);
   assert.equal(legacySettings.partSizeMb, 32);
   assert.equal(legacySettings.partConcurrency, 8);
@@ -186,6 +189,10 @@ test('runtime settings validation and persistence', (t) => {
   assert.throws(
     () => validateRuntimeSettingsInput({ ...base, partConcurrency: 0 }),
     /单任务分片并发数/,
+  );
+  assert.throws(
+    () => validateRuntimeSettingsInput({ ...base, syncEnabled: 'false' }),
+    /同步功能开关/,
   );
   assert.throws(() => validateRuntimeSettingsInput(null), /请求体/);
 });
@@ -246,8 +253,18 @@ test('TencentCosAdapter lists paginated objects relative to prefix and streams d
 
   const bucketCalls: Array<Record<string, unknown>> = [];
   const objectCalls: Array<Record<string, unknown>> = [];
+  const urlCalls: Array<Record<string, unknown>> = [];
   const content = Buffer.from('hello cos adapter');
   const fakeCos = {
+    getObjectUrl(
+      params: Record<string, unknown>,
+      callback: (error: null, data: { Url: string }) => void,
+    ) {
+      urlCalls.push({ ...params });
+      const url = `https://${String(params.Bucket)}.cos.${String(params.Region)}.myqcloud.com/${String(params.Key)}?sign=mock`;
+      callback(null, { Url: url });
+      return url;
+    },
     async getBucket(params: Record<string, unknown>) {
       bucketCalls.push({ ...params });
       if (!params.Marker) {
@@ -351,6 +368,24 @@ test('TencentCosAdapter lists paginated objects relative to prefix and streams d
   assert.equal(bucketCalls[0].Marker, undefined);
   assert.equal(bucketCalls[0].MaxKeys, 1000);
   assert.equal(bucketCalls[1].Marker, 'public/b.txt');
+
+  const directUrl = await adapter.createDownloadUrl('a.txt', {
+    bucketId: 1,
+    fileName: '中文 a.txt',
+    expiresSeconds: 3600,
+  });
+  assert.equal(
+    directUrl,
+    'https://bucket-1250000000.cos.ap-guangzhou.myqcloud.com/public/a.txt?sign=mock',
+  );
+  assert.equal(urlCalls.length, 1);
+  assert.equal(urlCalls[0].Key, 'public/a.txt');
+  assert.equal(urlCalls[0].Sign, true);
+  assert.equal(urlCalls[0].Expires, 3600);
+  const disposition = (urlCalls[0].Query as Record<string, string>)[
+    'response-content-disposition'
+  ];
+  assert.match(disposition ?? '', /^attachment; filename="__ a\.txt"; filename\*=UTF-8''/);
 
   const dest = path.join(tempDir, 'a.txt.part');
   const progress: number[] = [];

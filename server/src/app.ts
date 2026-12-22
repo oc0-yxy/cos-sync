@@ -18,6 +18,7 @@ import type {
   BucketSummaryDto,
   CleanupResponseDto,
   CreateJobsResponseDto,
+  DirectLinkResponseDto,
   FileDto,
   JobDto,
   JobResponseDto,
@@ -28,6 +29,7 @@ import type {
 import type { AppConfig, CosConfig } from './config.js';
 import { AdminService, type AdapterFactory } from './admin.js';
 import { createCosAdapter } from './cos/index.js';
+import { createMockObjectStream } from './cos/mock.js';
 import {
   BucketRegistry,
   bucketLocalDir,
@@ -50,6 +52,7 @@ import {
 } from './utils.js';
 
 const RECOVERY_MAX_ATTEMPTS = 3;
+const DIRECT_LINK_EXPIRES_SECONDS = 24 * 60 * 60;
 
 export interface BuildAppOptions {
   config: AppConfig;
@@ -100,6 +103,23 @@ function parseOptionalBucketId(raw: unknown): number | null {
     throw new HttpError(400, '无效的存储桶 ID');
   }
   const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new HttpError(400, '无效的存储桶 ID');
+  }
+  return id;
+}
+
+function parseBodyBucketId(raw: unknown): number {
+  const text =
+    typeof raw === 'number'
+      ? String(raw)
+      : typeof raw === 'string'
+        ? raw.trim()
+        : '';
+  if (!/^\d+$/.test(text)) {
+    throw new HttpError(400, '无效的存储桶 ID');
+  }
+  const id = Number(text);
   if (!Number.isSafeInteger(id) || id <= 0) {
     throw new HttpError(400, '无效的存储桶 ID');
   }
@@ -233,6 +253,7 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
       objectCount,
       directoryCount,
       ttlDays: settings.cacheTtlDays,
+      syncEnabled: settings.syncEnabled,
     };
   };
 
@@ -460,6 +481,9 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
   app.post<{ Body: { bucketId?: unknown; keys?: unknown } }>(
     '/api/jobs',
     async (request): Promise<CreateJobsResponseDto> => {
+      if (!settingsStore.get().syncEnabled) {
+        throw new HttpError(403, '同步功能已在控制台关闭，请直接下载文件');
+      }
       const body =
         request.body && typeof request.body === 'object'
           ? request.body
@@ -468,6 +492,114 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
       return { jobs };
     },
   );
+
+  app.post<{ Body: { bucketId?: unknown; key?: unknown } }>(
+    '/api/direct-link',
+    async (request): Promise<DirectLinkResponseDto> => {
+      const body =
+        request.body && typeof request.body === 'object'
+          ? (request.body as { bucketId?: unknown; key?: unknown })
+          : {};
+      const bucketId = parseBodyBucketId(body.bucketId);
+      const key = typeof body.key === 'string' ? body.key : '';
+      if (!key) {
+        throw new HttpError(400, '缺少文件路径');
+      }
+      const bucket = registry.get(bucketId);
+      if (!bucket) {
+        throw new HttpError(404, '存储桶不存在或已被删除');
+      }
+      const object = db.getObject(bucketId, key);
+      if (!object) {
+        throw new HttpError(404, '文件不存在或元数据尚未同步');
+      }
+      const expiresSeconds = DIRECT_LINK_EXPIRES_SECONDS;
+      const url = await bucket.adapter.createDownloadUrl(key, {
+        bucketId,
+        fileName: object.name,
+        expiresSeconds,
+      });
+      return {
+        url,
+        expiresAt: new Date(Date.now() + expiresSeconds * 1000).toISOString(),
+      };
+    },
+  );
+
+  app.route<{
+    Querystring: { bucketId?: string; key?: string };
+  }>({
+    method: ['GET', 'HEAD'],
+    url: '/api/direct-mock',
+    handler: async (request, reply) => {
+      const bucketId = parseOptionalBucketId(request.query.bucketId);
+      if (bucketId === null) {
+        throw new HttpError(400, '缺少存储桶 ID');
+      }
+      const key = typeof request.query.key === 'string' ? request.query.key : '';
+      if (!key) {
+        throw new HttpError(400, '缺少文件路径');
+      }
+      const bucket = registry.get(bucketId);
+      if (!bucket || !bucket.adapter.mock) {
+        throw new HttpError(404, '接口不存在或不是 Mock 存储桶');
+      }
+      const object = db.getObject(bucketId, key);
+      if (!object) {
+        throw new HttpError(404, '文件不存在或元数据尚未同步');
+      }
+
+      const size = object.size;
+      const rawRange = request.headers.range;
+      const range = parseRangeHeader(typeof rawRange === 'string' ? rawRange : undefined, size);
+      if (range.kind === 'invalid') {
+        return reply
+          .code(416)
+          .header('Content-Range', `bytes */${size}`)
+          .send({ error: '请求的下载范围无效' });
+      }
+
+      let statusCode = 200;
+      let start = 0;
+      let end = Math.max(size - 1, 0);
+      const headers: Record<string, string | number> = {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': buildContentDisposition(object.name),
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (range.kind === 'range') {
+        statusCode = 206;
+        start = range.start;
+        end = range.end;
+        headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+        headers['Content-Length'] = end - start + 1;
+      } else {
+        headers['Content-Length'] = size;
+      }
+
+      reply.hijack();
+      const raw = reply.raw;
+      if (request.method === 'HEAD' || size === 0) {
+        raw.writeHead(statusCode, headers);
+        raw.end();
+        return reply;
+      }
+
+      const stream = createMockObjectStream(key, start, end);
+      stream.on('error', (error) => {
+        request.log.warn({ err: error, bucketId, key }, 'mock direct stream error');
+        raw.destroy();
+      });
+      raw.on('error', () => stream.destroy());
+      raw.on('close', () => stream.destroy());
+
+      raw.writeHead(statusCode, headers);
+      stream.pipe(raw);
+      return reply;
+    },
+  });
 
   app.get<{ Params: { id: string } }>(
     '/api/jobs/:id',

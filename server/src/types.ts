@@ -61,11 +61,19 @@ export interface RangeDownloadOptions {
   onProgress?: (loaded: number) => void;
 }
 
+export interface DirectDownloadUrlOptions {
+  bucketId: number;
+  fileName: string;
+  expiresSeconds: number;
+}
+
 export interface CosAdapter {
   readonly mock: boolean;
   readonly sourceLabel: string;
   readonly prefix: string;
   listObjects(): Promise<RemoteObject[]>;
+  /** Build a temporary direct download URL for the original remote object. */
+  createDownloadUrl(key: string, options: DirectDownloadUrlOptions): Promise<string>;
   /**
    * Download an inclusive byte range into destPath at writeOffset using
    * positional writes. Must not truncate or delete destPath on failure so

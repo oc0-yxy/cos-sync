@@ -14,6 +14,7 @@ import type {
   BrowseResponseDto,
   CleanupResponseDto,
   CreateJobsResponseDto,
+  DirectLinkResponseDto,
   JobDto,
   JobResponseDto,
   RuntimeSettingsDto,
@@ -22,9 +23,11 @@ import type {
 import type { AppConfig, CosConfig } from '../server/src/config.js';
 import type { AppContext } from '../server/src/app.js';
 import { buildApp } from '../server/src/app.js';
+import { MockCosAdapter } from '../server/src/cos/mock.js';
 import { FatalDownloadError } from '../server/src/types.js';
 import type {
   CosAdapter,
+  DirectDownloadUrlOptions,
   RangeDownloadOptions,
   RemoteObject,
 } from '../server/src/types.js';
@@ -72,6 +75,13 @@ class TestAdapter implements CosAdapter {
 
   async probe(): Promise<{ message: string }> {
     return { message: '测试适配器连接成功' };
+  }
+
+  async createDownloadUrl(key: string, options: DirectDownloadUrlOptions): Promise<string> {
+    if (!this.files.has(key)) {
+      throw new FatalDownloadError(`对象不存在: ${key}`);
+    }
+    return `https://cos.example.test/${encodeURIComponent(key)}?bucket=${options.bucketId}&expires=${options.expiresSeconds}`;
   }
 
   async downloadRange(
@@ -967,6 +977,7 @@ test('admin console manages multiple buckets, renames local folders and clears c
   );
   assert.equal(initialSettingsResponse.statusCode, 200);
   assert.deepEqual(initialSettingsResponse.body, {
+    syncEnabled: true,
     metadataIntervalMs: 15_000,
     syncConcurrency: 3,
     cacheTtlDays: 7,
@@ -981,6 +992,7 @@ test('admin console manages multiple buckets, renames local folders and clears c
     token,
     '/api/admin/settings',
     {
+      syncEnabled: true,
       metadataIntervalMs: 1_000,
       syncConcurrency: 3,
       cacheTtlDays: 7,
@@ -994,6 +1006,7 @@ test('admin console manages multiple buckets, renames local folders and clears c
   assert.match(invalidSettings.body.error ?? '', /元数据同步间隔/);
 
   const savedSettings = await adminPost<RuntimeSettingsDto>(ctx, token, '/api/admin/settings', {
+    syncEnabled: true,
     metadataIntervalMs: 10_000,
     syncConcurrency: 5,
     cacheTtlDays: 3,
@@ -1004,6 +1017,7 @@ test('admin console manages multiple buckets, renames local folders and clears c
   });
   assert.equal(savedSettings.statusCode, 200);
   assert.deepEqual(savedSettings.body, {
+    syncEnabled: true,
     metadataIntervalMs: 10_000,
     syncConcurrency: 5,
     cacheTtlDays: 3,
@@ -1281,4 +1295,116 @@ test('admin console manages multiple buckets, renames local folders and clears c
   const publicStatusAfterDelete = await getJson<StatusResponseDto>(ctx, '/api/status');
   assert.equal(publicStatusAfterDelete.meta.bucketCount, 1);
   assert.equal(publicStatusAfterDelete.meta.objectCount, 4);
+});
+
+test('mock bucket direct links stream object content without caching', async (t) => {
+  const adapter = new MockCosAdapter({
+    objects: [{ key: 'docs/demo.bin', size: 1024, lastModified: '2026-12-01T00:00:00.000Z' }],
+  });
+  const { ctx, bucketId } = await setup(t, adapter);
+  await ctx.metadata.syncOnce();
+
+  const link = await postJson<DirectLinkResponseDto>(ctx, '/api/direct-link', {
+    bucketId,
+    key: 'docs/demo.bin',
+  });
+  assert.equal(link.url, `/api/direct-mock?bucketId=${bucketId}&key=docs%2Fdemo.bin`);
+  assert.ok(Date.parse(link.expiresAt) > Date.now());
+
+  const full = await ctx.app.inject({ method: 'GET', url: link.url });
+  assert.equal(full.statusCode, 200);
+  assert.equal(full.headers['content-length'], '1024');
+  assert.match(String(full.headers['content-disposition']), /attachment; filename="demo\.bin"/);
+  assert.equal(full.rawPayload.length, 1024);
+
+  const partial = await ctx.app.inject({
+    method: 'GET',
+    url: link.url,
+    headers: { range: 'bytes=10-25' },
+  });
+  assert.equal(partial.statusCode, 206);
+  assert.equal(partial.headers['content-range'], 'bytes 10-25/1024');
+  assert.equal(partial.rawPayload.length, 16);
+  assert.deepEqual(partial.rawPayload, full.rawPayload.subarray(10, 26));
+});
+
+test('direct COS links work and sync can be disabled from admin settings', async (t) => {
+  const adapter = new TestAdapter();
+  addSampleFiles(adapter);
+  const { ctx, dataDir, bucketId } = await setup(t, adapter);
+  await ctx.metadata.syncOnce();
+
+  const direct = await postJson<DirectLinkResponseDto>(ctx, '/api/direct-link', {
+    bucketId,
+    key: 'docs/readme.txt',
+  });
+  assert.match(direct.url, /^https:\/\/cos\.example\.test\/docs%2Freadme\.txt\?/);
+  assert.ok(Date.parse(direct.expiresAt) > Date.now());
+
+  const missingFile = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/direct-link',
+    payload: { bucketId, key: 'missing.txt' },
+  });
+  assert.equal(missingFile.statusCode, 404);
+  assert.match(missingFile.json<{ error?: string }>().error ?? '', /文件不存在/);
+
+  const missingBucket = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/direct-link',
+    payload: { bucketId: 999, key: 'docs/readme.txt' },
+  });
+  assert.equal(missingBucket.statusCode, 404);
+
+  const token = await setupAdminToken(ctx);
+  const current = await adminRequest<RuntimeSettingsDto>(
+    ctx,
+    token,
+    'GET',
+    '/api/admin/settings',
+  );
+  assert.equal(current.statusCode, 200);
+  assert.equal(current.body.syncEnabled, true);
+
+  const disabled = await adminPost<RuntimeSettingsDto>(ctx, token, '/api/admin/settings', {
+    ...current.body,
+    syncEnabled: false,
+  });
+  assert.equal(disabled.statusCode, 200);
+  assert.equal(disabled.body.syncEnabled, false);
+
+  const status = await getJson<StatusResponseDto>(ctx, '/api/status');
+  assert.equal(status.meta.syncEnabled, false);
+  const browse = await getJson<BrowseResponseDto>(ctx, `/api/browse?bucketId=${bucketId}`);
+  assert.equal(browse.meta.syncEnabled, false);
+
+  const blockedJob = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/jobs',
+    payload: { bucketId, keys: ['docs/readme.txt'] },
+  });
+  assert.equal(blockedJob.statusCode, 403);
+  assert.match(blockedJob.json<{ error?: string }>().error ?? '', /同步功能/);
+
+  const directWhileDisabled = await postJson<DirectLinkResponseDto>(ctx, '/api/direct-link', {
+    bucketId,
+    key: 'docs/readme.txt',
+  });
+  assert.equal(directWhileDisabled.url, direct.url);
+
+  // Re-enabling sync allows jobs again and the worker can process them.
+  const enabled = await adminPost<RuntimeSettingsDto>(ctx, token, '/api/admin/settings', {
+    ...current.body,
+    syncEnabled: true,
+  });
+  assert.equal(enabled.statusCode, 200);
+  assert.equal(enabled.body.syncEnabled, true);
+  ctx.worker.start();
+  const jobs = await postJson<CreateJobsResponseDto>(ctx, '/api/jobs', {
+    bucketId,
+    keys: ['docs/readme.txt'],
+  });
+  const ready = await waitForJob(ctx, jobs.jobs[0].id);
+  assert.equal(ready.status, 'ready');
+  assert.ok(fs.existsSync(path.join(dataDir, 'files', 'default', String(ready.id))));
 });

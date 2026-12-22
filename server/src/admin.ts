@@ -648,12 +648,16 @@ export class AdminService {
     ) {
       this.cleanup.reschedule();
     }
-    if (saved.syncConcurrency !== previous.syncConcurrency) {
+    if (
+      saved.syncConcurrency !== previous.syncConcurrency ||
+      saved.syncEnabled !== previous.syncEnabled
+    ) {
       this.worker.notify();
     }
 
     this.logger.info(
       {
+        syncEnabled: saved.syncEnabled,
         metadataIntervalMs: saved.metadataIntervalMs,
         syncConcurrency: saved.syncConcurrency,
         cacheTtlDays: saved.cacheTtlDays,

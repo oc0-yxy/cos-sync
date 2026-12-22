@@ -107,6 +107,7 @@ const pendingDeleteBucket = ref<AdminBucketDto | null>(null);
 const deleteRunning = ref(false);
 
 const settingsForm = reactive({
+  syncEnabled: true,
   metadataIntervalSec: '15',
   syncConcurrency: '3',
   cacheTtlDays: '7',
@@ -187,6 +188,7 @@ function bucketSyncLabel(bucket: AdminBucketDto): string {
 }
 
 function applySettingsToForm(settings: RuntimeSettingsDto): void {
+  settingsForm.syncEnabled = settings.syncEnabled;
   settingsForm.metadataIntervalSec = String(Math.round(settings.metadataIntervalMs / 1000));
   settingsForm.syncConcurrency = String(settings.syncConcurrency);
   settingsForm.cacheTtlDays = String(settings.cacheTtlDays);
@@ -219,6 +221,7 @@ function buildSettingsPayload(): RuntimeSettingsDto {
     throw new Error('请填写有效的数字');
   }
   return {
+    syncEnabled: settingsForm.syncEnabled,
     metadataIntervalMs: Math.round(metadataSec * 1000),
     syncConcurrency: Math.round(concurrency),
     cacheTtlDays: Math.round(ttlDays),
@@ -1073,7 +1076,7 @@ onBeforeUnmount(() => {
             <div class="flex flex-col gap-1.5 border-b p-5">
               <h2 class="text-base font-semibold tracking-tight">同步与清理设置</h2>
               <p class="text-sm text-muted-foreground">
-                调整元数据刷新频率、同步并发、分片下载和缓存清理策略，保存后立即生效，无需重启服务。
+                控制文件同步开关，调整元数据刷新频率、同步并发、分片下载和缓存清理策略，保存后立即生效，无需重启服务。
               </p>
             </div>
 
@@ -1087,6 +1090,25 @@ onBeforeUnmount(() => {
                   <TriangleExclamationPoint class="mt-0.5 size-4 shrink-0" />
                   <span class="break-words">{{ settingsError }}</span>
                 </div>
+
+                <label
+                  class="flex cursor-pointer items-start gap-3 rounded-lg border bg-muted/20 p-3.5"
+                >
+                  <input
+                    id="settings-sync-enabled"
+                    v-model="settingsForm.syncEnabled"
+                    type="checkbox"
+                    class="mt-0.5 size-4 shrink-0 accent-primary disabled:cursor-not-allowed disabled:opacity-50"
+                    :disabled="settingsSaving"
+                  />
+                  <span class="flex flex-col gap-1">
+                    <span class="text-sm font-medium leading-none">启用文件同步</span>
+                    <span class="text-xs leading-relaxed text-muted-foreground">
+                      开启后首页支持按需同步、缓存与断点续传；关闭后不显示同步选项，所有文件直接提供 COS
+                      原始下载和复制链接按钮，不再创建新的同步任务。
+                    </span>
+                  </span>
+                </label>
 
                 <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                   <div class="grid gap-2">

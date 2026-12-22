@@ -10,6 +10,7 @@ import type {
   BrowseResponseDto,
   CleanupResponseDto,
   CreateJobsResponseDto,
+  DirectLinkResponseDto,
   RuntimeSettingsDto,
   StatusResponseDto,
 } from '@shared/types';
@@ -102,6 +103,13 @@ export function createJobs(
 
 export function downloadUrl(jobId: number): string {
   return `/api/download/${jobId}`;
+}
+
+export function fetchDirectLink(bucketId: number, key: string): Promise<DirectLinkResponseDto> {
+  return request<DirectLinkResponseDto>('/api/direct-link', {
+    method: 'POST',
+    body: JSON.stringify({ bucketId, key }),
+  });
 }
 
 // ---------------------------------------------------------------------------

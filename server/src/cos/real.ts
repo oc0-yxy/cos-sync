@@ -3,9 +3,15 @@ import path from 'node:path';
 import { finished } from 'node:stream/promises';
 import COS from 'cos-nodejs-sdk-v5';
 import type { CosConfig } from '../config.js';
-import type { CosAdapter, RangeDownloadOptions, RemoteObject } from '../types.js';
+import type {
+  CosAdapter,
+  DirectDownloadUrlOptions,
+  RangeDownloadOptions,
+  RemoteObject,
+} from '../types.js';
 import { FatalDownloadError } from '../types.js';
 import {
+  buildContentDisposition,
   delay,
   errorMessage,
   normalizeRemoteDate,
@@ -138,6 +144,39 @@ export class TencentCosAdapter implements CosAdapter {
     }
 
     return objects;
+  }
+
+  async createDownloadUrl(key: string, options: DirectDownloadUrlOptions): Promise<string> {
+    const fullKey = this.prefix + key;
+    return new Promise<string>((resolve, reject) => {
+      try {
+        this.cos.getObjectUrl(
+          {
+            Bucket: this.bucket,
+            Region: this.region,
+            Key: fullKey,
+            Sign: true,
+            Expires: options.expiresSeconds,
+            Query: {
+              'response-content-disposition': buildContentDisposition(options.fileName),
+            },
+          },
+          (error, data) => {
+            if (error) {
+              reject(new Error(`生成 COS 直链失败 (${key}): ${errorMessage(error)}`));
+              return;
+            }
+            if (!data?.Url) {
+              reject(new Error(`生成 COS 直链失败 (${key}): 未返回 URL`));
+              return;
+            }
+            resolve(data.Url);
+          },
+        );
+      } catch (error) {
+        reject(new Error(`生成 COS 直链失败 (${key}): ${errorMessage(error)}`));
+      }
+    });
   }
 
   async downloadRange(

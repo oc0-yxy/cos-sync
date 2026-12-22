@@ -5,6 +5,7 @@ import { HttpError } from './utils.js';
 export const RUNTIME_SETTINGS_STATE_KEY = 'runtime_settings';
 
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsDto = {
+  syncEnabled: true,
   metadataIntervalMs: 15_000,
   syncConcurrency: 3,
   cacheTtlDays: 7,
@@ -20,7 +21,9 @@ interface Limit {
   max: number;
 }
 
-const LIMITS: Record<keyof RuntimeSettingsDto, Limit> = {
+type IntegerSettingKey = Exclude<keyof RuntimeSettingsDto, 'syncEnabled'>;
+
+const LIMITS: Record<IntegerSettingKey, Limit> = {
   metadataIntervalMs: {
     label: '元数据同步间隔',
     min: 5_000,
@@ -58,7 +61,7 @@ const LIMITS: Record<keyof RuntimeSettingsDto, Limit> = {
   },
 };
 
-function coerceStoredInt(value: unknown, key: keyof RuntimeSettingsDto): number {
+function coerceStoredInt(value: unknown, key: IntegerSettingKey): number {
   const limit = LIMITS[key];
   const fallback = DEFAULT_RUNTIME_SETTINGS[key];
   const numeric = typeof value === 'number' ? value : Number(value);
@@ -72,6 +75,7 @@ export function loadRuntimeSettings(db: AppDatabase): RuntimeSettingsDto {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     return {
+      syncEnabled: typeof parsed.syncEnabled === 'boolean' ? parsed.syncEnabled : true,
       metadataIntervalMs: coerceStoredInt(parsed.metadataIntervalMs, 'metadataIntervalMs'),
       syncConcurrency: coerceStoredInt(parsed.syncConcurrency, 'syncConcurrency'),
       cacheTtlDays: coerceStoredInt(parsed.cacheTtlDays, 'cacheTtlDays'),
@@ -91,7 +95,7 @@ export function validateRuntimeSettingsInput(raw: unknown): RuntimeSettingsDto {
   }
   const body = raw as Record<string, unknown>;
 
-  const read = (key: keyof RuntimeSettingsDto): number => {
+  const read = (key: IntegerSettingKey): number => {
     const limit = LIMITS[key];
     const value = body[key];
     if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -106,7 +110,13 @@ export function validateRuntimeSettingsInput(raw: unknown): RuntimeSettingsDto {
     return value;
   };
 
+  const rawSyncEnabled = body.syncEnabled;
+  if (rawSyncEnabled !== undefined && typeof rawSyncEnabled !== 'boolean') {
+    throw new HttpError(400, '同步功能开关必须是布尔值');
+  }
+
   return {
+    syncEnabled: rawSyncEnabled ?? true,
     metadataIntervalMs: read('metadataIntervalMs'),
     syncConcurrency: read('syncConcurrency'),
     cacheTtlDays: read('cacheTtlDays'),
@@ -130,6 +140,7 @@ export class RuntimeSettingsStore {
 
   update(db: AppDatabase, next: RuntimeSettingsDto): RuntimeSettingsDto {
     this.current = {
+      syncEnabled: next.syncEnabled,
       metadataIntervalMs: next.metadataIntervalMs,
       syncConcurrency: next.syncConcurrency,
       cacheTtlDays: next.cacheTtlDays,

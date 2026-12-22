@@ -60,6 +60,8 @@ export interface MetaStatusDto {
   objectCount: number;
   directoryCount: number;
   ttlDays: number;
+  /** Whether on-demand local sync is enabled in the admin console. */
+  syncEnabled: boolean;
 }
 
 export interface CacheSummaryDto {
@@ -104,6 +106,17 @@ export interface CreateJobsResponseDto {
 
 export interface JobResponseDto {
   job: JobDto;
+}
+
+export interface DirectLinkRequestDto {
+  bucketId: number;
+  key: string;
+}
+
+export interface DirectLinkResponseDto {
+  /** Signed COS URL (or a local fallback URL for the mock bucket). */
+  url: string;
+  expiresAt: string;
 }
 
 export interface CleanupResponseDto {
@@ -184,6 +197,8 @@ export interface AdminBucketDeleteResponseDto {
 }
 
 export interface RuntimeSettingsDto {
+  /** When false, the home page downloads directly from COS instead of creating sync jobs. */
+  syncEnabled: boolean;
   metadataIntervalMs: number;
   syncConcurrency: number;
   cacheTtlDays: number;

@@ -46,6 +46,7 @@ import {
   createJobs,
   downloadUrl,
   fetchBrowse,
+  fetchDirectLink,
   fetchStatus,
 } from '../api';
 import {
@@ -74,6 +75,9 @@ const selected = reactive(new Set<string>());
 const creatingKeys = reactive(new Set<string>());
 const copiedJobId = ref<number | null>(null);
 let copiedResetTimer: number | undefined;
+const directPendingKeys = reactive(new Set<string>());
+const copiedDirectKey = ref<string | null>(null);
+let copiedDirectTimer: number | undefined;
 
 let fastTimer: number | undefined;
 let slowTimer: number | undefined;
@@ -91,6 +95,8 @@ const meta = computed<MetaStatusDto | null>(
 );
 const cache = computed(() => status.value?.cache ?? null);
 const activeJobCount = computed(() => status.value?.activeJobCount ?? 0);
+const syncEnabled = computed(() => meta.value?.syncEnabled ?? true);
+const showSelection = computed(() => syncEnabled.value && !isSyncedMode.value);
 
 const activeJobsVisible = computed(() =>
   files.value.some(
@@ -266,7 +272,7 @@ function syncedFileLocation(file: FileDto): string {
 
 function metaSignatureOf(value: MetaStatusDto | null | undefined): string {
   if (!value) return '';
-  return `${value.configured}:${value.bucketCount}:${value.lastSyncAt ?? ''}:${value.lastSyncError ?? ''}`;
+  return `${value.configured}:${value.bucketCount}:${value.syncEnabled}:${value.lastSyncAt ?? ''}:${value.lastSyncError ?? ''}`;
 }
 
 function toggleSelect(key: string): void {
@@ -304,15 +310,16 @@ async function loadBrowse(options: { silent?: boolean } = {}): Promise<void> {
   try {
     const query = committedQuery.value.trim();
     const bucketId = currentBucketId.value;
+    const syncedFilterActive = syncEnabled.value && syncedOnly.value;
     let response: BrowseResponseDto;
 
     if (bucketId === null) {
-      response = await fetchBrowse(syncedOnly.value ? { syncedOnly: true } : {});
+      response = await fetchBrowse(syncedFilterActive ? { syncedOnly: true } : {});
     } else if (query) {
       response = await fetchBrowse({
         bucketId,
         q: query,
-        syncedOnly: syncedOnly.value,
+        syncedOnly: syncedFilterActive,
       });
     } else {
       response = await fetchBrowse({
@@ -320,7 +327,7 @@ async function loadBrowse(options: { silent?: boolean } = {}): Promise<void> {
         prefix: prefix.value,
         page: page.value,
         pageSize: PAGE_SIZE,
-        syncedOnly: syncedOnly.value,
+        syncedOnly: syncedFilterActive,
       });
     }
 
@@ -457,7 +464,7 @@ async function clearSearch(): Promise<void> {
 
 async function syncKeys(rawKeys: string[]): Promise<boolean> {
   const bucketId = currentBucketId.value;
-  if (bucketId === null) return false;
+  if (bucketId === null || !syncEnabled.value) return false;
   const freshKeys = rawKeys.filter((key) => !creatingKeys.has(key));
   if (freshKeys.length === 0) return false;
 
@@ -572,6 +579,48 @@ async function downloadFile(file: FileDto): Promise<void> {
   triggerBrowserDownload(url);
 }
 
+async function resolveDirectLink(file: FileDto): Promise<string> {
+  const response = await fetchDirectLink(file.bucketId, file.key);
+  return new URL(response.url, window.location.origin).href;
+}
+
+async function downloadDirect(file: FileDto): Promise<void> {
+  if (directPendingKeys.has(file.key)) return;
+  directPendingKeys.add(file.key);
+  try {
+    const url = await resolveDirectLink(file);
+    triggerBrowserDownload(url);
+  } catch (error) {
+    showToast(errorText(error), 'error');
+  } finally {
+    directPendingKeys.delete(file.key);
+  }
+}
+
+async function copyDirectLink(file: FileDto): Promise<void> {
+  if (directPendingKeys.has(file.key)) return;
+  directPendingKeys.add(file.key);
+  try {
+    const link = await resolveDirectLink(file);
+    const copied = await copyTextToClipboard(link);
+    if (!copied) {
+      showToast('复制下载链接失败，请手动复制', 'error');
+      return;
+    }
+    copiedDirectKey.value = file.key;
+    if (copiedDirectTimer !== undefined) window.clearTimeout(copiedDirectTimer);
+    copiedDirectTimer = window.setTimeout(() => {
+      copiedDirectKey.value = null;
+      copiedDirectTimer = undefined;
+    }, 2000);
+    showToast('COS 下载链接已复制（24 小时内有效）', 'success');
+  } catch (error) {
+    showToast(errorText(error), 'error');
+  } finally {
+    directPendingKeys.delete(file.key);
+  }
+}
+
 function handleVisibilityChange(): void {
   if (document.visibilityState === 'visible') {
     void pollStatus();
@@ -582,6 +631,18 @@ function handleVisibilityChange(): void {
 watch(activeJobsVisible, (isActive, wasActive) => {
   if (wasActive && !isActive) {
     void pollStatus();
+  }
+});
+
+watch(syncEnabled, (enabled) => {
+  if (enabled) return;
+  const wasSyncedView = syncedOnly.value || isSyncedMode.value;
+  syncedOnly.value = false;
+  selected.clear();
+  directPendingKeys.clear();
+  copiedDirectKey.value = null;
+  if (wasSyncedView) {
+    void loadBrowse({ silent: true });
   }
 });
 
@@ -602,6 +663,7 @@ onBeforeUnmount(() => {
   if (fastTimer !== undefined) window.clearInterval(fastTimer);
   if (slowTimer !== undefined) window.clearInterval(slowTimer);
   if (copiedResetTimer !== undefined) window.clearTimeout(copiedResetTimer);
+  if (copiedDirectTimer !== undefined) window.clearTimeout(copiedDirectTimer);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
 });
 </script>
@@ -721,6 +783,7 @@ onBeforeUnmount(() => {
 
           <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
             <label
+              v-if="syncEnabled"
               class="inline-flex h-9 w-fit shrink-0 select-none items-center gap-2 rounded-md px-1 text-sm text-muted-foreground"
               title="仅显示已同步到本地、可直接下载的文件"
             >
@@ -763,7 +826,7 @@ onBeforeUnmount(() => {
               </form>
 
               <Button
-                v-if="!isSyncedMode"
+                v-if="syncEnabled && !isSyncedMode"
                 class="h-9 w-full sm:w-auto"
                 :disabled="selectedCount === 0 || syncingSelection"
                 @click="syncSelected"
@@ -919,7 +982,7 @@ onBeforeUnmount(() => {
         <Table v-else class="min-w-[920px] table-fixed">
           <TableHeader>
             <TableRow class="hover:bg-transparent">
-              <TableHead v-if="!isSyncedMode" class="w-12 pl-4 pr-2">
+              <TableHead v-if="showSelection" class="w-12 pl-4 pr-2">
                 <input
                   type="checkbox"
                   class="size-4 accent-primary disabled:cursor-not-allowed disabled:opacity-50"
@@ -930,18 +993,18 @@ onBeforeUnmount(() => {
                   @change="toggleSelectAll"
                 />
               </TableHead>
-              <TableHead class="w-auto" :class="isSyncedMode && 'pl-4'">名称</TableHead>
+              <TableHead class="w-auto" :class="!showSelection && 'pl-4'">名称</TableHead>
               <TableHead class="w-28">大小</TableHead>
               <TableHead class="w-44">修改时间</TableHead>
-              <TableHead class="w-60">状态</TableHead>
+              <TableHead v-if="syncEnabled" class="w-60">状态</TableHead>
               <TableHead class="w-48 pr-4 text-right">操作</TableHead>
             </TableRow>
           </TableHeader>
 
           <TableBody>
             <TableRow v-for="dir in directories" :key="dir.path">
-              <TableCell v-if="!isSyncedMode" class="pl-4 pr-2"></TableCell>
-              <TableCell class="max-w-0" :class="isSyncedMode && 'pl-4'">
+              <TableCell v-if="showSelection" class="pl-4 pr-2"></TableCell>
+              <TableCell class="max-w-0" :class="!showSelection && 'pl-4'">
                 <button
                   type="button"
                   class="flex max-w-full items-center gap-2.5 rounded-sm text-left outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
@@ -963,7 +1026,7 @@ onBeforeUnmount(() => {
               </TableCell>
               <TableCell class="text-sm text-muted-foreground">—</TableCell>
               <TableCell class="text-sm text-muted-foreground">—</TableCell>
-              <TableCell>
+              <TableCell v-if="syncEnabled">
                 <span class="text-sm text-muted-foreground">文件夹</span>
               </TableCell>
               <TableCell class="pr-4 text-right">
@@ -984,7 +1047,7 @@ onBeforeUnmount(() => {
               :key="file.key"
               :class="selected.has(file.key) && 'bg-muted/50'"
             >
-              <TableCell v-if="!isSyncedMode" class="pl-4 pr-2">
+              <TableCell v-if="showSelection" class="pl-4 pr-2">
                 <input
                   type="checkbox"
                   class="size-4 accent-primary"
@@ -993,7 +1056,7 @@ onBeforeUnmount(() => {
                   @change="toggleSelect(file.key)"
                 />
               </TableCell>
-              <TableCell class="max-w-0" :class="isSyncedMode && 'pl-4'">
+              <TableCell class="max-w-0" :class="!showSelection && 'pl-4'">
                 <div class="flex min-w-0 items-center gap-2.5">
                   <span
                     class="flex size-8 shrink-0 items-center justify-center rounded-md border bg-background text-muted-foreground"
@@ -1028,7 +1091,7 @@ onBeforeUnmount(() => {
               <TableCell class="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
                 {{ formatDateTime(file.lastModified) }}
               </TableCell>
-              <TableCell>
+              <TableCell v-if="syncEnabled">
                 <div class="flex flex-col gap-1.5">
                   <div class="flex items-center gap-2">
                     <span
@@ -1066,7 +1129,36 @@ onBeforeUnmount(() => {
                 </div>
               </TableCell>
               <TableCell class="pr-4 text-right">
-                <template v-if="!file.job">
+                <template v-if="!syncEnabled">
+                  <div class="flex items-center justify-end gap-1.5">
+                    <Button
+                      size="sm"
+                      class="h-8 px-2.5"
+                      :disabled="directPendingKeys.has(file.key)"
+                      @click="downloadDirect(file)"
+                    >
+                      <LoaderCircle
+                        v-if="directPendingKeys.has(file.key)"
+                        class="size-3.5 animate-spin"
+                      />
+                      <Download v-else class="size-3.5" />
+                      下载
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      class="h-8 px-2.5"
+                      :disabled="directPendingKeys.has(file.key)"
+                      title="复制 COS 原始文件下载链接"
+                      @click="copyDirectLink(file)"
+                    >
+                      <Check v-if="copiedDirectKey === file.key" class="size-3.5" />
+                      <Copy v-else class="size-3.5" />
+                      {{ copiedDirectKey === file.key ? '已复制' : '复制链接' }}
+                    </Button>
+                  </div>
+                </template>
+                <template v-else-if="!file.job">
                   <Button
                     variant="outline"
                     size="sm"
@@ -1137,9 +1229,9 @@ onBeforeUnmount(() => {
               class="hover:bg-transparent"
             >
               <TableCell
-                :colspan="isSyncedMode ? 5 : 6"
+                :colspan="!syncEnabled ? 4 : isSyncedMode ? 5 : 6"
                 class="h-48 text-center"
-                :class="isSyncedMode && 'pl-4'"
+                :class="!showSelection && 'pl-4'"
               >
                 <div class="flex flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
                   <template v-if="loading">
@@ -1198,7 +1290,7 @@ onBeforeUnmount(() => {
                 <template v-if="directories.length > 0">
                   · {{ directories.length }} 个子目录
                 </template>
-                <template v-if="!loading && files.length > 0">
+                <template v-if="syncEnabled && !loading && files.length > 0">
                   · 已缓存 {{ files.filter((file) => file.job?.status === 'ready').length }} 个
                 </template>
               </span>
@@ -1234,7 +1326,10 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <footer class="flex flex-col gap-2 px-1 text-xs text-muted-foreground sm:flex-row sm:items-center">
+      <footer
+        v-if="syncEnabled"
+        class="flex flex-col gap-2 px-1 text-xs text-muted-foreground sm:flex-row sm:items-center"
+      >
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span>缓存 {{ cache?.readyJobs ?? 0 }} 个文件 · {{ formatBytes(cache?.readyBytes ?? 0) }}</span>
           <span>保留 {{ meta?.ttlDays ?? '—' }} 天</span>

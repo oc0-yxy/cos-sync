@@ -283,7 +283,9 @@ export class JobWorker {
   private tick(): void {
     if (!this.started) return;
 
-    const concurrency = Math.max(1, Math.floor(this.getSettings().syncConcurrency));
+    const settings = this.getSettings();
+    if (!settings.syncEnabled) return;
+    const concurrency = Math.max(1, Math.floor(settings.syncConcurrency));
     while (this.active.size < concurrency) {
       let job: JobRecord | null;
       try {

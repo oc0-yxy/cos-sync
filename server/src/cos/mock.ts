@@ -2,9 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { once } from 'node:events';
+import { Readable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import type {
   CosAdapter,
+  DirectDownloadUrlOptions,
   RangeDownloadOptions,
   RemoteObject,
 } from '../types.js';
@@ -83,6 +85,13 @@ export class MockCosAdapter implements CosAdapter {
     return { message: `Mock 演示数据源可用（${this.objects.length} 个演示对象）` };
   }
 
+  async createDownloadUrl(key: string, options: DirectDownloadUrlOptions): Promise<string> {
+    if (!this.objectsByKey.has(key)) {
+      throw new FatalDownloadError(`模拟对象不存在: ${key}`);
+    }
+    return `/api/direct-mock?bucketId=${options.bucketId}&key=${encodeURIComponent(key)}`;
+  }
+
   async downloadRange(
     key: string,
     destPath: string,
@@ -146,6 +155,26 @@ export class MockCosAdapter implements CosAdapter {
       throw error;
     }
   }
+}
+
+export function createMockObjectStream(key: string, start: number, end: number): Readable {
+  const pattern = buildPattern(key);
+  let position = start;
+  return new Readable({
+    read() {
+      if (position > end) {
+        this.push(null);
+        return;
+      }
+      const length = Math.min(CHUNK_SIZE, end - position + 1);
+      const chunk = Buffer.allocUnsafe(length);
+      for (let index = 0; index < length; index += 1) {
+        chunk[index] = pattern[(position + index) % pattern.length];
+      }
+      position += length;
+      this.push(chunk);
+    },
+  });
 }
 
 function buildPattern(key: string): Buffer {
