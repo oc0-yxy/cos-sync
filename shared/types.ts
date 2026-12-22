@@ -132,6 +132,21 @@ export interface ApiErrorDto {
   error: string;
 }
 
+export interface SiteAuthStatusDto {
+  /** True when the homepage access password has been set. */
+  enabled: boolean;
+  authenticated: boolean;
+}
+
+export interface SiteAuthLoginResponseDto {
+  authenticated: boolean;
+  expiresAt: string;
+}
+
+export interface AdminSitePasswordStatusDto {
+  enabled: boolean;
+}
+
 export interface AdminAuthStatusDto {
   initialized: boolean;
   authenticated: boolean;

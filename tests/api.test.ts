@@ -11,6 +11,7 @@ import type {
   AdminBucketsResponseDto,
   AdminBucketTestResponseDto,
   AdminLoginResponseDto,
+  AdminSitePasswordStatusDto,
   BrowseResponseDto,
   CleanupResponseDto,
   CreateJobsResponseDto,
@@ -18,6 +19,8 @@ import type {
   JobDto,
   JobResponseDto,
   RuntimeSettingsDto,
+  SiteAuthLoginResponseDto,
+  SiteAuthStatusDto,
   StatusResponseDto,
 } from '../shared/types.js';
 import type { AppConfig, CosConfig } from '../server/src/config.js';
@@ -1295,6 +1298,199 @@ test('admin console manages multiple buckets, renames local folders and clears c
   const publicStatusAfterDelete = await getJson<StatusResponseDto>(ctx, '/api/status');
   assert.equal(publicStatusAfterDelete.meta.bucketCount, 1);
   assert.equal(publicStatusAfterDelete.meta.objectCount, 4);
+});
+
+test('homepage access password protects public APIs with an HttpOnly session cookie', async (t) => {
+  const adapter = new TestAdapter();
+  addSampleFiles(adapter);
+  const { ctx, bucketId } = await setup(t, adapter);
+  await ctx.metadata.syncOnce();
+  const token = await setupAdminToken(ctx);
+
+  const initialSiteStatus = await getJson<SiteAuthStatusDto>(ctx, '/api/site/auth/status');
+  assert.deepEqual(initialSiteStatus, { enabled: false, authenticated: true });
+  await getJson<StatusResponseDto>(ctx, '/api/status');
+
+  const shortPassword = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/admin/site-password',
+    headers: { authorization: `Bearer ${token}` },
+    payload: { password: '12345' },
+  });
+  assert.equal(shortPassword.statusCode, 400);
+  assert.match(shortPassword.json<{ error?: string }>().error ?? '', /至少需要 6 位/);
+
+  const saved = await adminPost<AdminSitePasswordStatusDto>(
+    ctx,
+    token,
+    '/api/admin/site-password',
+    { password: 'home-access-1' },
+  );
+  assert.equal(saved.statusCode, 200);
+  assert.equal(saved.body.enabled, true);
+  const passwordStatus = await adminRequest<AdminSitePasswordStatusDto>(
+    ctx,
+    token,
+    'GET',
+    '/api/admin/site-password',
+  );
+  assert.equal(passwordStatus.body.enabled, true);
+
+  const anonymousStatus = await ctx.app.inject({ method: 'GET', url: '/api/site/auth/status' });
+  assert.equal(anonymousStatus.statusCode, 200);
+  assert.deepEqual(anonymousStatus.json<SiteAuthStatusDto>(), {
+    enabled: true,
+    authenticated: false,
+  });
+  assert.equal((await ctx.app.inject({ method: 'GET', url: '/api/health' })).statusCode, 200);
+  assert.equal(
+    (await adminRequest<RuntimeSettingsDto>(ctx, token, 'GET', '/api/admin/settings')).statusCode,
+    200,
+  );
+  const adminStatus = await ctx.app.inject({
+    method: 'GET',
+    url: '/api/status',
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(adminStatus.statusCode, 200);
+
+  const blockedRequests = [
+    ctx.app.inject({ method: 'GET', url: '/api/status' }),
+    ctx.app.inject({ method: 'GET', url: '/api/browse' }),
+    ctx.app.inject({
+      method: 'POST',
+      url: '/api/jobs',
+      payload: { bucketId, keys: ['docs/readme.txt'] },
+    }),
+    ctx.app.inject({
+      method: 'POST',
+      url: '/api/direct-link',
+      payload: { bucketId, key: 'docs/readme.txt' },
+    }),
+    ctx.app.inject({
+      method: 'GET',
+      url: `/api/direct-mock?bucketId=${bucketId}&key=docs%2Freadme.txt`,
+    }),
+    ctx.app.inject({ method: 'GET', url: '/api/download/1' }),
+  ];
+  for (const response of await Promise.all(blockedRequests)) {
+    assert.equal(response.statusCode, 401, response.body);
+    assert.match(response.json<{ error?: string }>().error ?? '', /访问密码/);
+  }
+
+  const wrongLogin = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/site/auth/login',
+    payload: { password: 'wrong-password' },
+  });
+  assert.equal(wrongLogin.statusCode, 401);
+  assert.match(wrongLogin.json<{ error?: string }>().error ?? '', /访问密码错误/);
+
+  const login = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/site/auth/login',
+    payload: { password: 'home-access-1' },
+  });
+  assert.equal(login.statusCode, 200);
+  const loginBody = login.json<SiteAuthLoginResponseDto>();
+  assert.equal(loginBody.authenticated, true);
+  assert.ok(Date.parse(loginBody.expiresAt) > Date.now());
+  const loginSetCookie = login.headers['set-cookie'];
+  const rawSetCookie = Array.isArray(loginSetCookie) ? loginSetCookie[0] : loginSetCookie;
+  assert.ok(rawSetCookie);
+  assert.match(rawSetCookie, /^cos_site_session=/);
+  assert.match(rawSetCookie, /HttpOnly/);
+  assert.match(rawSetCookie, /SameSite=Lax/);
+  assert.match(rawSetCookie, /Max-Age=604800/);
+  const cookie = rawSetCookie.split(';')[0];
+
+  const authedStatus = await ctx.app.inject({
+    method: 'GET',
+    url: '/api/status',
+    headers: { cookie },
+  });
+  assert.equal(authedStatus.statusCode, 200);
+  const authedBrowse = await ctx.app.inject({
+    method: 'GET',
+    url: '/api/browse',
+    headers: { cookie },
+  });
+  assert.equal(authedBrowse.statusCode, 200);
+  const authedLink = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/direct-link',
+    headers: { cookie },
+    payload: { bucketId, key: 'docs/readme.txt' },
+  });
+  assert.equal(authedLink.statusCode, 200);
+  assert.match(authedLink.json<DirectLinkResponseDto>().url, /^https:\/\/cos\.example\.test\//);
+  const authedSiteStatus = await ctx.app.inject({
+    method: 'GET',
+    url: '/api/site/auth/status',
+    headers: { cookie },
+  });
+  assert.deepEqual(authedSiteStatus.json<SiteAuthStatusDto>(), {
+    enabled: true,
+    authenticated: true,
+  });
+
+  // Changing the password invalidates existing homepage sessions.
+  const changed = await adminPost<AdminSitePasswordStatusDto>(
+    ctx,
+    token,
+    '/api/admin/site-password',
+    { password: 'new-access-2' },
+  );
+  assert.equal(changed.statusCode, 200);
+  const oldCookieStatus = await ctx.app.inject({
+    method: 'GET',
+    url: '/api/status',
+    headers: { cookie },
+  });
+  assert.equal(oldCookieStatus.statusCode, 401);
+  const oldPasswordLogin = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/site/auth/login',
+    payload: { password: 'home-access-1' },
+  });
+  assert.equal(oldPasswordLogin.statusCode, 401);
+
+  const newLogin = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/site/auth/login',
+    payload: { password: 'new-access-2' },
+  });
+  assert.equal(newLogin.statusCode, 200);
+  const newSetCookie = newLogin.headers['set-cookie'];
+  const newRawCookie = Array.isArray(newSetCookie) ? newSetCookie[0] : newSetCookie;
+  assert.ok(newRawCookie);
+  const newCookie = newRawCookie.split(';')[0];
+
+  const logout = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/site/auth/logout',
+    headers: { cookie: newCookie },
+    payload: {},
+  });
+  assert.equal(logout.statusCode, 200);
+  const logoutCookie = logout.headers['set-cookie'];
+  const logoutRaw = Array.isArray(logoutCookie) ? logoutCookie[0] : logoutCookie;
+  assert.match(logoutRaw ?? '', /Max-Age=0/);
+  assert.equal((await ctx.app.inject({ method: 'GET', url: '/api/status' })).statusCode, 401);
+
+  const disabled = await adminRequest<AdminSitePasswordStatusDto>(
+    ctx,
+    token,
+    'DELETE',
+    '/api/admin/site-password',
+  );
+  assert.equal(disabled.statusCode, 200);
+  assert.equal(disabled.body.enabled, false);
+  assert.equal((await ctx.app.inject({ method: 'GET', url: '/api/status' })).statusCode, 200);
+  assert.deepEqual(
+    (await ctx.app.inject({ method: 'GET', url: '/api/site/auth/status' })).json<SiteAuthStatusDto>(),
+    { enabled: false, authenticated: true },
+  );
 });
 
 test('mock bucket direct links stream object content without caching', async (t) => {

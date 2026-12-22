@@ -7,6 +7,7 @@
 - **统一管理控制台（`/console`）**：支持添加、编辑、删除多个存储桶；COS 配置、元数据同步间隔、同步并发数、缓存保留天数、自动清理间隔全部在控制台表单中配置，保存后持久化并热生效，无需重启服务。
 - **多存储桶与本地路径**：每个存储桶配置一个唯一的“路径名称”（如 `release`、`ftp-havon`），保存后自动在 `DATA_DIR/files/<路径名称>/` 创建本地缓存文件夹；首页先展示存储桶列表，点击进入对应存储桶浏览、搜索、同步和下载。修改路径名称会同步重命名本地文件夹并更新任务缓存路径。
 - **管理员登录**：首次访问控制台可设置管理员密码；也可通过 `ADMIN_PASSWORD` 环境变量指定。登录后获得 12 小时有效的 Bearer token，管理接口均需鉴权。
+- **主页访问密码**：可在管理控制台设置、修改或关闭独立的“主页访问密码”。开启后访问首页需先输入访问密码，登录成功获得 7 天有效的 `HttpOnly` 签名 Cookie；未登录访问浏览、状态、同步任务、本地下载、COS 直链接口均返回 401，避免公网部署时被随意下载消耗 COS 流量。修改或关闭密码会立即使旧会话失效。
 - **COS 配置**：支持真实 COS 与 Mock 演示模式切换、连接测试、热应用；不再需要自定义域名配置。切换 Bucket / Region / 前缀 / 模式会清空该存储桶的旧元数据、任务和本地缓存并重新同步。SecretKey 永不回显，SecretId 仅返回脱敏提示。
 - **本地元数据缓存**：后台按控制台设置的间隔调用各存储桶的 COS `ListObjects` 把对象元数据快照写入本地 SQLite；浏览、目录导航、搜索全部查本地库。
 - **按需异步同步**：点击“同步”只创建任务并返回，后台 Worker 按控制台设置的并发数用官方 Node.js COS SDK 拉取文件，实时写入进度，任务状态持久化，刷新页面不丢失。
@@ -64,8 +65,9 @@ npm start
 1. 打开 `http://<服务器IP>:3000/console`。
 2. 首次访问时设置管理员密码（未设置 `ADMIN_PASSWORD` 时），或使用 `ADMIN_PASSWORD` 登录。
 3. 在“存储桶管理”中点击“添加存储桶”，填写路径名称、选择真实 COS 或 Mock 演示，并填写 Bucket、Region、SecretId、SecretKey 等信息，点击“测试连接”后保存。保存后自动创建 `DATA_DIR/files/<路径名称>` 并开始同步元数据。
-4. 在“同步与清理设置”中按需调整是否启用文件同步、元数据同步间隔、同步并发数、缓存保留天数、自动清理间隔并保存。
-5. 打开 `http://<服务器IP>:3000/`，在存储桶列表中点击对应路径名称进入浏览、同步和下载。
+4. 建议先在“主页访问密码”中设置访问密码（至少 6 位），避免公网部署后被随意下载消耗 COS 流量；不需要时可随时修改或关闭。
+5. 在“同步与清理设置”中按需调整是否启用文件同步、元数据同步间隔、同步并发数、缓存保留天数、自动清理间隔并保存。
+6. 打开 `http://<服务器IP>:3000/`，输入主页访问密码后，在存储桶列表中点击对应路径名称进入浏览、同步和下载。
 
 Windows 上后台运行可使用 NSSM、WinSW 或任务计划程序托管 `node dist/server/src/server.js`；Linux 上可使用 systemd。**注意保持单进程实例**，不要使用 PM2 cluster 模式，否则定时同步和任务队列会重复执行。
 
@@ -100,6 +102,7 @@ Mock 模式下内置了文档、安装包、备份、中文文件名等 13 个�
 | 控制台配置 | 默认值 | 说明 |
 | --- | --- | --- |
 | 存储桶列表 | 空 | 可添加多个存储桶；每个桶包含路径名称、Mock/真实模式、SecretId、SecretKey、Bucket、Region、对象前缀、Mock 延迟 |
+| 主页访问密码 | 未设置（不验证） | 设置后首页需登录访问；至少 6 位，支持修改/关闭；修改或关闭会使旧登录 Cookie 立即失效 |
 | 启用文件同步 | 开启 | 关闭后首页直接展示 COS 原始文件下载和复制链接按钮，不提供同步选项；新同步任务会被拒绝，已有任务可重新开启后继续 |
 | 路径名称 | - | 唯一，不能包含 `/ \ : * ? " < > \|` 等字符、不能以点开头/结尾；对应本地文件夹 `DATA_DIR/files/<路径名称>` |
 | 元数据同步间隔 | `15` 秒 | 允许 5 秒 ~ 1 小时，建议 10~30 秒 |
@@ -119,7 +122,8 @@ Mock 模式下内置了文档、安装包、备份、中文文件名等 13 个�
    │ 存储桶列表 → 浏览/同步/下载   │ 登录（首次初始化或 ADMIN_PASSWORD）
    │                              │ 存储桶增删改/连接测试、同步与清理设置、手动清理缓存
    ▼                              ▼
-Fastify API ── admin 路由使用 Bearer token 校验
+Fastify API ── admin 路由使用 Bearer token 校验；主页公开 API 在开启访问密码后校验签名 Cookie
+  ├─ /api/site/auth/status|login|logout   主页访问密码状态、登录（写入 HttpOnly Cookie）与退出
   ├─ GET  /api/browse                     无 bucketId 返回存储桶列表；带 bucketId 浏览/搜索对应桶
   ├─ POST /api/jobs                       创建异步同步任务（{ bucketId, keys }），关闭同步时返回 403
   ├─ POST /api/direct-link                获取 COS 原始文件临时签名直链（{ bucketId, key }，默认 24 小时有效）
@@ -130,6 +134,7 @@ Fastify API ── admin 路由使用 Bearer token 校验
   ├─ POST /api/admin/buckets/test         连接测试（编辑时留空密钥可复用已保存值）
   ├─ PUT /api/admin/buckets/:id           编辑存储桶（路径改名/数据源切换）
   ├─ DELETE /api/admin/buckets/:id        删除存储桶及本地缓存目录
+  ├─ GET/POST/DELETE /api/admin/site-password 主页访问密码状态/设置/关闭
   ├─ GET/POST /api/admin/settings         运行时设置读取/保存并热生效
   └─ POST /api/admin/cleanup              管理员手动清理过期缓存
 后台服务
@@ -157,7 +162,8 @@ Fastify API ── admin 路由使用 Bearer token 校验
 
 ### 控制台、存储桶配置与运行时设置
 
-- **认证**：`GET /api/admin/auth/status` 返回是否已初始化及当前 token 是否有效；首次初始化 `POST /api/admin/auth/setup` 或登录 `POST /api/admin/auth/login` 返回有效期 12 小时的签名 token。前端将 token 保存在 `sessionStorage`，管理接口通过 `Authorization: Bearer <token>` 访问。若设置了 `ADMIN_PASSWORD`，登录只接受该密码。
+- **管理员认证**：`GET /api/admin/auth/status` 返回是否已初始化及当前 token 是否有效；首次初始化 `POST /api/admin/auth/setup` 或登录 `POST /api/admin/auth/login` 返回有效期 12 小时的签名 token。前端将 token 保存在 `sessionStorage`，管理接口通过 `Authorization: Bearer <token>` 访问。若设置了 `ADMIN_PASSWORD`，登录只接受该密码。
+- **主页访问密码**：`GET/POST/DELETE /api/admin/site-password` 读取/设置/关闭访问密码（均需管理员 Bearer token）；密码使用 `scrypt` 哈希存放在 `app_state.site_password_hash`。登录接口 `POST /api/site/auth/login` 校验成功后签发 7 天有效的 HMAC 签名 Cookie（`cos_site_session`，`HttpOnly; SameSite=Lax; Path=/`），登录失败按 IP 限制频率（10 分钟内最多 8 次，超限锁 5 分钟）。开启密码后，除 `/api/health`、`/api/site/auth/*` 和 `/api/admin/*` 外的主页 API 均需有效 Cookie，否则返回 401；首页会切换到密码登录页，登录后提供“退出”按钮。
 - **连接测试**：`POST /api/admin/buckets/test` 使用表单当前值（编辑时传 `id`，密钥留空沿用已保存密钥）创建临时适配器并调用 `probe()`，真实 COS 使用一次 `MaxKeys=1` 的列举请求验证连通性，超时 15 秒。
 - **存储桶增删改**：新增时校验路径名称唯一并创建本地目录；编辑支持修改路径名称（迁移本地目录与任务路径）和修改数据源（清空旧缓存并重新同步）；删除会停止后台任务、清理元数据、任务记录和本地缓存文件夹后移除配置并重启后台循环。
 - **同步与清理设置**：`POST /api/admin/settings` 校验并保存启用文件同步、元数据同步间隔、同步并发数、缓存保留天数、自动清理间隔、分片阈值、分片大小和单任务分片并发数。所有设置保存在控制台并可热生效：元数据定时器和清理定时器立即按新周期重排，Worker 下次调度使用新的同步开关、并发与分片配置；关闭同步后 Worker 暂停领取 queued 任务，重新开启后继续；修改保留天数后，可等待下次自动清理或到控制台手动清理一次。

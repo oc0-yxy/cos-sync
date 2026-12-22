@@ -7,11 +7,14 @@ import type {
   AdminBucketTestRequestDto,
   AdminBucketTestResponseDto,
   AdminLoginResponseDto,
+  AdminSitePasswordStatusDto,
   BrowseResponseDto,
   CleanupResponseDto,
   CreateJobsResponseDto,
   DirectLinkResponseDto,
   RuntimeSettingsDto,
+  SiteAuthLoginResponseDto,
+  SiteAuthStatusDto,
   StatusResponseDto,
 } from '@shared/types';
 
@@ -89,6 +92,30 @@ export function fetchBrowse(params: BrowseParams): Promise<BrowseResponseDto> {
 
 export function fetchStatus(): Promise<StatusResponseDto> {
   return request<StatusResponseDto>('/api/status');
+}
+
+export function fetchAdminStatus(): Promise<StatusResponseDto> {
+  return request<StatusResponseDto>('/api/status', {
+    headers: adminHeaders(),
+  });
+}
+
+export function fetchSiteAuthStatus(): Promise<SiteAuthStatusDto> {
+  return request<SiteAuthStatusDto>('/api/site/auth/status');
+}
+
+export function loginSite(password: string): Promise<SiteAuthLoginResponseDto> {
+  return request<SiteAuthLoginResponseDto>('/api/site/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ password }),
+  });
+}
+
+export function logoutSite(): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>('/api/site/auth/logout', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
 }
 
 export function createJobs(
@@ -209,6 +236,29 @@ export function runAdminCleanup(): Promise<CleanupResponseDto> {
     method: 'POST',
     headers: adminHeaders(),
     body: JSON.stringify({}),
+  });
+}
+
+export function fetchAdminSitePassword(): Promise<AdminSitePasswordStatusDto> {
+  return request<AdminSitePasswordStatusDto>('/api/admin/site-password', {
+    headers: adminHeaders(),
+  });
+}
+
+export function saveAdminSitePassword(
+  password: string,
+): Promise<AdminSitePasswordStatusDto> {
+  return request<AdminSitePasswordStatusDto>('/api/admin/site-password', {
+    method: 'POST',
+    headers: adminHeaders(),
+    body: JSON.stringify({ password }),
+  });
+}
+
+export function clearAdminSitePassword(): Promise<AdminSitePasswordStatusDto> {
+  return request<AdminSitePasswordStatusDto>('/api/admin/site-password', {
+    method: 'DELETE',
+    headers: adminHeaders(),
   });
 }
 

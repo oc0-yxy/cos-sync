@@ -14,6 +14,7 @@ import type {
   AdminBucketsResponseDto,
   AdminBucketTestResponseDto,
   AdminLoginResponseDto,
+  AdminSitePasswordStatusDto,
   BrowseResponseDto,
   BucketSummaryDto,
   CleanupResponseDto,
@@ -24,8 +25,11 @@ import type {
   JobResponseDto,
   MetaStatusDto,
   RuntimeSettingsDto,
+  SiteAuthLoginResponseDto,
+  SiteAuthStatusDto,
   StatusResponseDto,
 } from '../../shared/types.js';
+import { SiteAccessService } from './access.js';
 import type { AppConfig, CosConfig } from './config.js';
 import { AdminService, type AdapterFactory } from './admin.js';
 import { createCosAdapter } from './cos/index.js';
@@ -74,7 +78,21 @@ export interface AppContext {
   cleanup: CleanupService;
   tracker: ActiveDownloadTracker;
   admin: AdminService;
+  siteAccess: SiteAccessService;
   startBackground(): void;
+}
+
+function requiresSiteAuth(url: string): boolean {
+  const path = url.split('?')[0];
+  return (
+    path === '/api/browse' ||
+    path === '/api/status' ||
+    path === '/api/jobs' ||
+    path.startsWith('/api/jobs/') ||
+    path.startsWith('/api/download/') ||
+    path === '/api/direct-link' ||
+    path === '/api/direct-mock'
+  );
 }
 
 function parseId(raw: unknown): number {
@@ -150,6 +168,7 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
   });
 
   const db = new AppDatabase(path.join(config.dataDir, 'app.db'));
+  const siteAccess = new SiteAccessService({ db, logger: app.log });
   const settingsStore = new RuntimeSettingsStore(db, options.initialSettings);
   const adapterFactory: AdapterFactory =
     options.adapterFactory ?? ((cosConfig: CosConfig) => createCosAdapter(cosConfig));
@@ -310,7 +329,34 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
     return payload;
   });
 
+  app.addHook('onRequest', async (request, reply) => {
+    if (!requiresSiteAuth(request.url)) return;
+    if (
+      siteAccess.verifyRequest(request) ||
+      admin.verifyToken(getBearerToken(request))
+    ) {
+      return;
+    }
+    return reply.code(401).send({ error: '请输入主页访问密码' });
+  });
+
   app.get('/api/health', async () => ({ ok: true, serverTime: new Date().toISOString() }));
+
+  app.get(
+    '/api/site/auth/status',
+    async (request): Promise<SiteAuthStatusDto> => siteAccess.getStatus(request),
+  );
+
+  app.post(
+    '/api/site/auth/login',
+    async (request, reply): Promise<SiteAuthLoginResponseDto> =>
+      siteAccess.login(readPassword(request.body), request, reply),
+  );
+
+  app.post('/api/site/auth/logout', async (request, reply): Promise<{ ok: boolean }> => {
+    siteAccess.logout(request, reply);
+    return { ok: true };
+  });
 
   app.get<{
     Querystring: {
@@ -669,6 +715,30 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
   );
 
   app.get(
+    '/api/admin/site-password',
+    { preHandler: requireAdmin },
+    async (): Promise<AdminSitePasswordStatusDto> => ({ enabled: siteAccess.isEnabled() }),
+  );
+
+  app.post(
+    '/api/admin/site-password',
+    { preHandler: requireAdmin },
+    async (request): Promise<AdminSitePasswordStatusDto> => {
+      siteAccess.setPassword(readPassword(request.body));
+      return { enabled: true };
+    },
+  );
+
+  app.delete(
+    '/api/admin/site-password',
+    { preHandler: requireAdmin },
+    async (): Promise<AdminSitePasswordStatusDto> => {
+      siteAccess.clearPassword();
+      return { enabled: false };
+    },
+  );
+
+  app.get(
     '/api/admin/settings',
     { preHandler: requireAdmin },
     async (): Promise<RuntimeSettingsDto> => admin.getSettings(),
@@ -846,6 +916,7 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
     cleanup,
     tracker,
     admin,
+    siteAccess,
     startBackground(): void {
       metadata.start();
       worker.start();

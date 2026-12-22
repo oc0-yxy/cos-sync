@@ -15,6 +15,8 @@ import {
   Folder,
   Inbox,
   LoaderCircle,
+  LockKeyhole,
+  LogOut,
   RefreshCw,
   RotateCw,
   Search,
@@ -47,7 +49,10 @@ import {
   downloadUrl,
   fetchBrowse,
   fetchDirectLink,
+  fetchSiteAuthStatus,
   fetchStatus,
+  loginSite,
+  logoutSite,
 } from '../api';
 import {
   formatBytes,
@@ -70,6 +75,14 @@ const browsing = ref<BrowseResponseDto | null>(null);
 const status = ref<StatusResponseDto | null>(null);
 const loading = ref(false);
 const browseError = ref('');
+
+const siteAuthLoading = ref(true);
+const siteAuthLoadError = ref('');
+const sitePasswordEnabled = ref(false);
+const siteAuthenticated = ref(false);
+const siteLoginPassword = ref('');
+const siteLoginError = ref('');
+const siteLoginSubmitting = ref(false);
 
 const selected = reactive(new Set<string>());
 const creatingKeys = reactive(new Set<string>());
@@ -300,6 +313,31 @@ function resetSelectionAndPage(): void {
   selected.clear();
 }
 
+function resetSiteData(): void {
+  browsing.value = null;
+  status.value = null;
+  loading.value = false;
+  browseError.value = '';
+  selected.clear();
+  creatingKeys.clear();
+  directPendingKeys.clear();
+  copiedJobId.value = null;
+  copiedDirectKey.value = null;
+  lastMetaSignature = '';
+}
+
+function handleSiteUnauthorized(error: unknown): boolean {
+  if (error instanceof ApiError && error.status === 401) {
+    resetSiteData();
+    sitePasswordEnabled.value = true;
+    siteAuthenticated.value = false;
+    siteLoginPassword.value = '';
+    siteLoginError.value = '';
+    return true;
+  }
+  return false;
+}
+
 async function loadBrowse(options: { silent?: boolean } = {}): Promise<void> {
   const silent = options.silent === true;
   if (!silent) {
@@ -351,6 +389,7 @@ async function loadBrowse(options: { silent?: boolean } = {}): Promise<void> {
     pruneSelection(response.files);
     browseError.value = '';
   } catch (error) {
+    if (handleSiteUnauthorized(error)) return;
     if (error instanceof ApiError && error.status === 404 && currentBucketId.value !== null) {
       currentBucketId.value = null;
       prefix.value = '';
@@ -373,6 +412,7 @@ async function loadBrowse(options: { silent?: boolean } = {}): Promise<void> {
 }
 
 async function pollStatus(): Promise<void> {
+  if (!siteAuthenticated.value) return;
   try {
     const response = await fetchStatus();
     status.value = response;
@@ -381,8 +421,10 @@ async function pollStatus(): Promise<void> {
       lastMetaSignature = signature;
       void loadBrowse({ silent: true });
     }
-  } catch {
-    // Keep the last known status; the next poll will retry.
+  } catch (error) {
+    if (!handleSiteUnauthorized(error)) {
+      // Keep the last known status; the next poll will retry.
+    }
   }
 }
 
@@ -484,6 +526,10 @@ async function syncKeys(rawKeys: string[]): Promise<boolean> {
     await Promise.all([loadBrowse({ silent: true }), pollStatus()]);
     return true;
   } catch (error) {
+    if (handleSiteUnauthorized(error)) {
+      showToast('登录状态已失效，请重新输入访问密码', 'error');
+      return false;
+    }
     showToast(errorText(error), 'error');
     return false;
   } finally {
@@ -562,6 +608,10 @@ async function downloadFile(file: FileDto): Promise<void> {
 
   try {
     const response = await fetch(url, { method: 'HEAD' });
+    if (response.status === 401) {
+      handleSiteUnauthorized(new ApiError(401, '需要输入访问密码'));
+      return;
+    }
     if (!response.ok) {
       if (response.status === 404) {
         showToast('本地缓存不存在或已过期，请重新同步', 'error');
@@ -591,7 +641,9 @@ async function downloadDirect(file: FileDto): Promise<void> {
     const url = await resolveDirectLink(file);
     triggerBrowserDownload(url);
   } catch (error) {
-    showToast(errorText(error), 'error');
+    if (!handleSiteUnauthorized(error)) {
+      showToast(errorText(error), 'error');
+    }
   } finally {
     directPendingKeys.delete(file.key);
   }
@@ -615,14 +667,71 @@ async function copyDirectLink(file: FileDto): Promise<void> {
     }, 2000);
     showToast('COS 下载链接已复制（24 小时内有效）', 'success');
   } catch (error) {
-    showToast(errorText(error), 'error');
+    if (!handleSiteUnauthorized(error)) {
+      showToast(errorText(error), 'error');
+    }
   } finally {
     directPendingKeys.delete(file.key);
   }
 }
 
+async function initSiteAuth(): Promise<void> {
+  siteAuthLoading.value = true;
+  siteAuthLoadError.value = '';
+  try {
+    const auth = await fetchSiteAuthStatus();
+    sitePasswordEnabled.value = auth.enabled;
+    siteAuthenticated.value = auth.authenticated;
+    if (auth.enabled && !auth.authenticated) return;
+    await refreshAll();
+  } catch (error) {
+    siteAuthLoadError.value = errorText(error);
+  } finally {
+    siteAuthLoading.value = false;
+  }
+}
+
+async function submitSiteLogin(): Promise<void> {
+  if (siteLoginSubmitting.value) return;
+  if (!siteLoginPassword.value) {
+    siteLoginError.value = '请输入访问密码';
+    return;
+  }
+  siteLoginSubmitting.value = true;
+  siteLoginError.value = '';
+  try {
+    await loginSite(siteLoginPassword.value);
+    siteLoginPassword.value = '';
+    siteAuthenticated.value = true;
+    await refreshAll();
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      siteLoginError.value = '访问密码错误';
+    } else if (error instanceof ApiError && error.status === 429) {
+      siteLoginError.value = error.message;
+    } else {
+      siteLoginError.value = errorText(error);
+    }
+  } finally {
+    siteLoginSubmitting.value = false;
+  }
+}
+
+async function handleSiteLogout(): Promise<void> {
+  try {
+    await logoutSite();
+  } catch {
+    // Clear local state even if the request fails.
+  }
+  resetSiteData();
+  sitePasswordEnabled.value = true;
+  siteAuthenticated.value = false;
+  siteLoginPassword.value = '';
+  siteLoginError.value = '';
+}
+
 function handleVisibilityChange(): void {
-  if (document.visibilityState === 'visible') {
+  if (document.visibilityState === 'visible' && siteAuthenticated.value) {
     void pollStatus();
     if (activeJobsVisible.value) void loadBrowse({ silent: true });
   }
@@ -647,14 +756,14 @@ watch(syncEnabled, (enabled) => {
 });
 
 onMounted(async () => {
-  await refreshAll();
+  await initSiteAuth();
   fastTimer = window.setInterval(() => {
-    if (activeJobsVisible.value) {
+    if (siteAuthenticated.value && activeJobsVisible.value) {
       void loadBrowse({ silent: true });
     }
   }, 1000);
   slowTimer = window.setInterval(() => {
-    void pollStatus();
+    if (siteAuthenticated.value) void pollStatus();
   }, 5000);
   document.addEventListener('visibilitychange', handleVisibilityChange);
 });
@@ -670,7 +779,75 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="flex min-h-screen flex-col bg-muted/30">
-    <div class="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 px-4 py-6 sm:px-6 lg:py-8">
+    <div
+      v-if="siteAuthLoading"
+      class="flex flex-1 items-center justify-center gap-3 px-4 py-10 text-sm text-muted-foreground"
+    >
+      <LoaderCircle class="size-5 animate-spin" />
+      <span>正在检查访问状态…</span>
+    </div>
+
+    <div v-else-if="siteAuthLoadError" class="flex flex-1 items-center justify-center px-4 py-10">
+      <section class="w-full max-w-sm rounded-xl border bg-card p-6 text-card-foreground shadow-sm sm:p-8">
+        <div
+          role="alert"
+          class="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-sm text-destructive"
+        >
+          <TriangleExclamationPoint class="mt-0.5 size-4 shrink-0" />
+          <span class="break-words">{{ siteAuthLoadError }}</span>
+        </div>
+        <Button variant="outline" class="mt-4 h-9 w-full" @click="initSiteAuth">
+          <RefreshCw class="size-3.5" />
+          重试
+        </Button>
+      </section>
+    </div>
+
+    <div
+      v-else-if="sitePasswordEnabled && !siteAuthenticated"
+      class="flex flex-1 items-center justify-center px-4 py-10"
+    >
+      <section class="w-full max-w-sm rounded-xl border bg-card p-6 text-card-foreground shadow-sm sm:p-8">
+        <div class="mb-6 flex flex-col gap-2">
+          <BrandLogo class="size-11 shrink-0" />
+          <h1 class="mt-1 text-xl font-semibold tracking-tight">版本同步</h1>
+          <p class="text-sm leading-relaxed text-muted-foreground">
+            请输入访问密码后浏览和下载文件。
+          </p>
+        </div>
+        <form class="flex flex-col gap-4" @submit.prevent="submitSiteLogin">
+          <div
+            v-if="siteLoginError"
+            role="alert"
+            class="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-sm text-destructive"
+          >
+            <TriangleExclamationPoint class="mt-0.5 size-4 shrink-0" />
+            <span class="break-words">{{ siteLoginError }}</span>
+          </div>
+          <div class="grid gap-2">
+            <label for="site-access-password" class="text-sm font-medium leading-none">
+              访问密码
+            </label>
+            <Input
+              id="site-access-password"
+              v-model="siteLoginPassword"
+              type="password"
+              placeholder="请输入主页访问密码"
+              autocomplete="current-password"
+              autofocus
+              :disabled="siteLoginSubmitting"
+            />
+          </div>
+          <Button type="submit" class="h-9 w-full" :disabled="siteLoginSubmitting">
+            <LoaderCircle v-if="siteLoginSubmitting" class="size-4 animate-spin" />
+            <LockKeyhole v-else class="size-4" />
+            {{ siteLoginSubmitting ? '验证中…' : '进入' }}
+          </Button>
+        </form>
+      </section>
+    </div>
+
+    <div v-else class="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 px-4 py-6 sm:px-6 lg:py-8">
       <header class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-center gap-3">
           <BrandLogo class="size-10 shrink-0" />
@@ -713,6 +890,16 @@ onBeforeUnmount(() => {
           <Button variant="outline" size="sm" :disabled="loading" @click="refreshAll">
             <RefreshCw :class="['size-3.5', loading && 'animate-spin']" />
             刷新
+          </Button>
+          <Button
+            v-if="sitePasswordEnabled"
+            variant="ghost"
+            size="sm"
+            class="text-muted-foreground hover:text-foreground"
+            @click="handleSiteLogout"
+          >
+            <LogOut class="size-3.5" />
+            退出
           </Button>
         </div>
       </header>

@@ -43,15 +43,18 @@ import TableHeader from '@/components/ui/TableHeader.vue';
 import TableRow from '@/components/ui/TableRow.vue';
 import {
   ApiError,
+  clearAdminSitePassword,
   createAdminBucket,
   deleteAdminBucket,
   fetchAdminAuthStatus,
   fetchAdminBuckets,
   fetchAdminSettings,
-  fetchStatus,
+  fetchAdminSitePassword,
+  fetchAdminStatus,
   loginAdmin,
   runAdminCleanup,
   saveAdminSettings,
+  saveAdminSitePassword,
   setStoredAdminToken,
   setupAdmin,
   testAdminBucket,
@@ -105,6 +108,12 @@ const bucketFormError = ref('');
 const deleteDialogOpen = ref(false);
 const pendingDeleteBucket = ref<AdminBucketDto | null>(null);
 const deleteRunning = ref(false);
+
+const sitePasswordEnabled = ref(false);
+const sitePasswordInput = ref('');
+const sitePasswordSaving = ref(false);
+const sitePasswordError = ref('');
+const sitePasswordDisableDialogOpen = ref(false);
 
 const settingsForm = reactive({
   syncEnabled: true,
@@ -236,14 +245,16 @@ async function loadConsoleData(): Promise<void> {
   dataLoading.value = true;
   dataError.value = '';
   try {
-    const [bucketsResponse, currentSettings, currentStatus] = await Promise.all([
+    const [bucketsResponse, currentSettings, currentStatus, sitePassword] = await Promise.all([
       fetchAdminBuckets(),
       fetchAdminSettings(),
-      fetchStatus(),
+      fetchAdminStatus(),
+      fetchAdminSitePassword(),
     ]);
     buckets.value = bucketsResponse.buckets;
     runtimeSettings.value = currentSettings;
     status.value = currentStatus;
+    sitePasswordEnabled.value = sitePassword.enabled;
     applySettingsToForm(currentSettings);
   } catch (error) {
     if (handleUnauthorized(error)) return;
@@ -326,7 +337,7 @@ async function pollStatus(): Promise<void> {
   if (!authenticated.value) return;
   try {
     const [currentStatus, bucketsResponse] = await Promise.all([
-      fetchStatus(),
+      fetchAdminStatus(),
       fetchAdminBuckets(),
     ]);
     status.value = currentStatus;
@@ -483,6 +494,50 @@ async function performDeleteBucket(): Promise<void> {
   } finally {
     deleteRunning.value = false;
     pendingDeleteBucket.value = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Homepage access password
+// ---------------------------------------------------------------------------
+
+async function handleSaveSitePassword(): Promise<void> {
+  if (sitePasswordSaving.value) return;
+  const password = sitePasswordInput.value;
+  if (password.length < 6) {
+    sitePasswordError.value = '访问密码至少需要 6 位';
+    return;
+  }
+  sitePasswordSaving.value = true;
+  sitePasswordError.value = '';
+  try {
+    const result = await saveAdminSitePassword(password);
+    sitePasswordEnabled.value = result.enabled;
+    sitePasswordInput.value = '';
+    showToast('主页访问密码已保存', 'success');
+  } catch (error) {
+    if (handleUnauthorized(error)) return;
+    sitePasswordError.value = errorText(error);
+  } finally {
+    sitePasswordSaving.value = false;
+  }
+}
+
+async function performDisableSitePassword(): Promise<void> {
+  sitePasswordDisableDialogOpen.value = false;
+  if (sitePasswordSaving.value) return;
+  sitePasswordSaving.value = true;
+  sitePasswordError.value = '';
+  try {
+    const result = await clearAdminSitePassword();
+    sitePasswordEnabled.value = result.enabled;
+    sitePasswordInput.value = '';
+    showToast('主页访问密码已关闭', 'success');
+  } catch (error) {
+    if (handleUnauthorized(error)) return;
+    sitePasswordError.value = errorText(error);
+  } finally {
+    sitePasswordSaving.value = false;
   }
 }
 
@@ -1069,6 +1124,84 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
+          <!-- Homepage access password -->
+          <section
+            class="overflow-hidden rounded-xl border bg-card text-card-foreground shadow-sm"
+          >
+            <div class="flex flex-col gap-1.5 border-b p-5">
+              <div class="flex flex-wrap items-center gap-2">
+                <h2 class="text-base font-semibold tracking-tight">主页访问密码</h2>
+                <span
+                  class="inline-flex items-center gap-1.5 text-xs"
+                  :class="sitePasswordEnabled ? 'text-emerald-700' : 'text-muted-foreground'"
+                >
+                  <span
+                    class="size-1.5 rounded-full"
+                    :class="sitePasswordEnabled ? 'bg-emerald-500' : 'bg-muted-foreground/40'"
+                    aria-hidden="true"
+                  ></span>
+                  {{ sitePasswordEnabled ? '已开启' : '未开启' }}
+                </span>
+              </div>
+              <p class="text-sm text-muted-foreground">
+                开启后访问首页需先输入访问密码；未登录时无法浏览元数据、创建同步任务、下载本地缓存或获取 COS
+                直链，避免公网部署时被随意下载消耗 COS 流量。
+              </p>
+            </div>
+
+            <div class="flex flex-col gap-4 p-5">
+              <div
+                v-if="sitePasswordError"
+                role="alert"
+                class="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-sm text-destructive"
+              >
+                <TriangleExclamationPoint class="mt-0.5 size-4 shrink-0" />
+                <span class="break-words">{{ sitePasswordError }}</span>
+              </div>
+
+              <form
+                class="flex flex-col gap-3 sm:flex-row sm:items-start"
+                @submit.prevent="handleSaveSitePassword"
+              >
+                <div class="grid max-w-md flex-1 gap-2">
+                  <label for="site-password-input" class="text-sm font-medium leading-none">
+                    {{ sitePasswordEnabled ? '修改访问密码' : '设置访问密码' }}
+                  </label>
+                  <Input
+                    id="site-password-input"
+                    v-model="sitePasswordInput"
+                    type="password"
+                    placeholder="至少 6 位"
+                    autocomplete="new-password"
+                    :disabled="sitePasswordSaving"
+                  />
+                  <p class="text-xs text-muted-foreground">
+                    修改或关闭后，已有首页登录会话会立即失效，需要使用新密码重新登录。
+                  </p>
+                </div>
+                <div class="flex gap-2 sm:pt-6">
+                  <Button
+                    type="submit"
+                    :disabled="sitePasswordSaving || sitePasswordInput.length === 0"
+                  >
+                    <LoaderCircle v-if="sitePasswordSaving" class="size-4 animate-spin" />
+                    <Save v-else class="size-4" />
+                    {{ sitePasswordSaving ? '保存中…' : '保存密码' }}
+                  </Button>
+                  <Button
+                    v-if="sitePasswordEnabled"
+                    type="button"
+                    variant="outline"
+                    :disabled="sitePasswordSaving"
+                    @click="sitePasswordDisableDialogOpen = true"
+                  >
+                    关闭密码
+                  </Button>
+                </div>
+              </form>
+            </div>
+          </section>
+
           <!-- Sync & cleanup settings -->
           <section
             class="overflow-hidden rounded-xl border bg-card text-card-foreground shadow-sm"
@@ -1368,6 +1501,15 @@ onBeforeUnmount(() => {
       confirm-text="继续清理"
       cancel-text="取消"
       @confirm="performCleanup"
+    />
+
+    <ConfirmDialog
+      v-model:open="sitePasswordDisableDialogOpen"
+      title="关闭主页访问密码"
+      description="关闭后任何能访问该地址的人都可以直接浏览和下载文件，确定关闭吗？"
+      confirm-text="确认关闭"
+      cancel-text="取消"
+      @confirm="performDisableSitePassword"
     />
 
     <Toaster position="bottom-right" theme="light" close-button />
